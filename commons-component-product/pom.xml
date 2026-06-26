@@ -23,7 +23,7 @@
   <parent>
     <artifactId>commons</artifactId>
     <groupId>io.meeds.commons</groupId>
-    <version>8.0.x-SNAPSHOT</version>
+    <version>8.0.x-meeds-qaui-SNAPSHOT</version>
   </parent>
   <artifactId>commons-component-product</artifactId>
   <packaging>jar</packaging>
