@@ -22,7 +22,7 @@
   <parent>
     <artifactId>commons</artifactId>
     <groupId>io.meeds.commons</groupId>
-    <version>8.0.x-SNAPSHOT</version>
+    <version>8.0.x-ai-contribution-SNAPSHOT</version>
   </parent>
   <artifactId>commons-search</artifactId>
   <packaging>jar</packaging>
