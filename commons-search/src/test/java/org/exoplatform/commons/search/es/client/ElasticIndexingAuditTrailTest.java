@@ -182,7 +182,6 @@ public class ElasticIndexingAuditTrailTest {
     assertTrue(audited.getValue(), audited.getValue().contains("\"id\":\"2\""));
   }
 
-  /** Sends the answer to the client as a 200 answer of its bulk request. */
   @Test
   public void anyOtherMessageKeepsItsTextWithoutTheSeparator() {
     assertEquals("index not found, news_v3", ElasticIndexingAuditTrail.escape("index not found; news_v3"));
@@ -197,6 +196,7 @@ public class ElasticIndexingAuditTrailTest {
     assertNull(ElasticIndexingAuditTrail.withoutSeparator(null));
   }
 
+  /** Sends the answer to the client as a 200 answer of its bulk request. */
   private static void sendBulk(ElasticIndexingAuditTrail auditTrail, String answer) {
     ElasticIndexingClient client = spy(new ElasticIndexingClient(auditTrail));
     doReturn(new ElasticResponse(answer, 200)).when(client).sendHttpPostRequest(anyString(), anyString());
