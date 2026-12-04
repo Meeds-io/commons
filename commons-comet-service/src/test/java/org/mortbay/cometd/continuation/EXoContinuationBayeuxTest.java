@@ -536,6 +536,46 @@ public class EXoContinuationBayeuxTest {
     }
   }
 
+  /**
+   * Through the started bayeux, a user session subscribes to a named channel
+   * and never to a wildcard channel, which would receive what is broadcast on
+   * the channels it covers.
+   */
+  @Test
+  public void testTheStartedBayeuxRefusesAUserSessionTheSubscriptionToAWildcardChannel() throws Exception {
+    EXoContinuationBayeux bayeux = newBayeux();
+    bayeux.setOption(BayeuxServerImpl.TRANSPORTS_OPTION, JSONHttpTransport.class.getName());
+    bayeux.start();
+    try {
+      storeUser("wild-user", true);
+      String token = bayeux.getUserToken("wild-user");
+      ServerMessage.Mutable reply = handle(bayeux, bayeux.newServerSession(), handshake("wild-user", token, null));
+      assertTrue(reply.isSuccessful());
+      String id = reply.getClientId();
+      ServerSessionImpl session = (ServerSessionImpl) bayeux.getSession(id);
+      assertNotNull(session);
+
+      for (String wildcard : List.of("/eXo/Application/Test/wild/**", "/eXo/Application/Test/wild/*", "/**", "/*")) {
+        assertFalse(wildcard, handle(bayeux, session, subscription(id, "wild-user", token, wildcard)).isSuccessful());
+      }
+      assertTrue(handle(bayeux, session, subscription(id, "wild-user", token, "/eXo/Application/Test/wild/named")).isSuccessful());
+
+      LocalSession publisher = bayeux.newLocalSession("publisher-wild");
+      publisher.handshake();
+      bayeux.createChannelIfAbsent("/eXo/Application/Test/wild/other")
+            .getReference()
+            .publish(publisher.getServerSession(), "other-channel", Promise.noop());
+      bayeux.createChannelIfAbsent("/eXo/Application/Test/wild/named")
+            .getReference()
+            .publish(publisher.getServerSession(), "named-channel", Promise.noop());
+
+      assertTrue(session.getQueue().stream().anyMatch(m -> "named-channel".equals(m.getData())));
+      assertTrue(session.getQueue().stream().noneMatch(m -> "other-channel".equals(m.getData())));
+    } finally {
+      bayeux.stop();
+    }
+  }
+
   private ServerMessage.Mutable handshake(String userId, String token, String clientId) {
     ServerMessage.Mutable message = new org.cometd.server.ServerMessageImpl();
     message.setChannel(Channel.META_HANDSHAKE);
@@ -551,6 +591,16 @@ public class EXoContinuationBayeuxTest {
     message.setChannel(Channel.META_CONNECT);
     message.setClientId(clientId);
     message.put("connectionType", "long-polling");
+    return message;
+  }
+
+  private ServerMessage.Mutable subscription(String clientId, String userId, String token, String channel) {
+    ServerMessage.Mutable message = new org.cometd.server.ServerMessageImpl();
+    message.setChannel(Channel.META_SUBSCRIBE);
+    message.setClientId(clientId);
+    message.put(Message.SUBSCRIPTION_FIELD, channel);
+    message.put("exoId", userId);
+    message.put("exoToken", token);
     return message;
   }
 
