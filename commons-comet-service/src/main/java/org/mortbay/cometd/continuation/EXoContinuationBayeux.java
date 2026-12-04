@@ -577,11 +577,20 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
 
     /**
      * {@inheritDoc}
+     * <p>
+     * A wildcard channel receives what is broadcast on the channels it covers,
+     * one segment below it for <code>/*</code>, every one for <code>/**</code>:
+     * only a local session and a trusted cluster session subscribe to one, a
+     * user session subscribes to a named channel only.
      */
     @Override
     public boolean canSubscribe(BayeuxServer server, ServerSession client, ServerChannel channel, ServerMessage message) {
-      return client != null && ((checkUser(message) && bayeux.isSessionUserActive(client)) || client.isLocalSession()
-          || isTrustedOortSession(client));
+      return client != null && ((!isWild(channel) && checkUser(message) && bayeux.isSessionUserActive(client))
+          || client.isLocalSession() || isTrustedOortSession(client));
+    }
+
+    private boolean isWild(ServerChannel channel) {
+      return channel != null && channel.isWild();
     }
 
     private boolean isOortHandshakeAttempt(ServerMessage message) {
