@@ -539,7 +539,7 @@ public class EXoContinuationBayeuxTest {
   /**
    * Through the started bayeux, a user session subscribes to a named channel
    * and never to a wildcard channel, which would receive what is broadcast on
-   * every channel under it.
+   * the channels it covers.
    */
   @Test
   public void testTheStartedBayeuxRefusesAUserSessionTheSubscriptionToAWildcardChannel() throws Exception {

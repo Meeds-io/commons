@@ -578,7 +578,8 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
     /**
      * {@inheritDoc}
      * <p>
-     * A wildcard channel receives what is broadcast on every channel under it:
+     * A wildcard channel receives what is broadcast on the channels it covers,
+     * one segment below it for <code>/*</code>, every one for <code>/**</code>:
      * only a local session and a trusted cluster session subscribe to one, a
      * user session subscribes to a named channel only.
      */
