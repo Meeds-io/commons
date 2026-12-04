@@ -41,9 +41,6 @@ import org.owasp.html.HtmlSanitizer;
 import org.owasp.html.HtmlStreamEventReceiver;
 import org.owasp.html.HtmlStreamRenderer;
 
-import com.google.javascript.jscomp.jarjar.com.google.common.collect.ImmutableMap;
-import com.google.javascript.jscomp.jarjar.com.google.common.collect.ImmutableSet;
-
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
 
@@ -259,9 +256,9 @@ abstract public class HTMLSanitizer {
 
   private static final CssSchema.Property                                     ASPECT_RATIO_PROPERTY       =
                                                                                                     new CssSchema.Property(5,
-                                                                                                                           ImmutableSet.of("auto",
-                                                                                                                                           "inherit"),
-                                                                                                                           ImmutableMap.of());
+                                                                                                                           Set.of("auto",
+                                                                                                                                  "inherit"),
+                                                                                                                           Map.of());
 
   /** A policy definition that matches the minimal HTML that eXo allows. */
   public static final Function<HtmlStreamEventReceiver, HtmlSanitizer.Policy> POLICY_DEFINITION        = new HtmlPolicyBuilder()
