@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import org.cometd.bayeux.ChannelId;
 import org.cometd.bayeux.server.ServerChannel;
 import org.cometd.bayeux.server.ServerMessage;
 import org.cometd.bayeux.server.ServerSession;
@@ -93,6 +94,66 @@ class EXoSecurityPolicyTest {
     assertFalse(policy.canSubscribe(bayeux, client, channel, message));
     bayeux.setOortTrusted(true);
     assertTrue(policy.canSubscribe(bayeux, client, channel, message));
+  }
+
+  @Test
+  void testAUserSessionCannotSubscribeToAWildcardChannel() {
+    ServerSession user = userSession();
+    ServerMessage subscribe = userMessage("john");
+
+    for (String wildcard : List.of("/a/**", "/a/*", "/**", "/*")) {
+      assertFalse(policy.canSubscribe(bayeux, user, channel(wildcard), subscribe), wildcard);
+    }
+  }
+
+  @Test
+  void testATrustedClusterDoesNotOpenWildcardChannelsToAUserSession() {
+    bayeux.setOortTrusted(true);
+    ServerSession user = userSession();
+    ServerMessage subscribe = userMessage("john");
+
+    for (String wildcard : List.of("/a/**", "/a/*", "/**", "/*")) {
+      assertFalse(policy.canSubscribe(bayeux, user, channel(wildcard), subscribe), wildcard);
+    }
+  }
+
+  @Test
+  void testAUserSessionStillSubscribesToANamedChannelOnItsToken() {
+    ServerSession user = userSession();
+    ServerMessage subscribe = userMessage("john");
+
+    assertTrue(policy.canSubscribe(bayeux, user, channel("/a/b"), subscribe));
+    assertTrue(policy.canSubscribe(bayeux, user, channel("/a"), subscribe));
+
+    when(subscribe.get("exoToken")).thenReturn("not-the-token");
+    assertFalse(policy.canSubscribe(bayeux, user, channel("/a/b"), subscribe));
+  }
+
+  @Test
+  void testALocalSessionSubscribesToAWildcardChannel() {
+    ServerSession local = mock(ServerSession.class);
+    when(local.isLocalSession()).thenReturn(true);
+
+    for (String wildcard : List.of("/a/**", "/a/*", "/**", "/*")) {
+      assertTrue(policy.canSubscribe(bayeux, local, channel(wildcard), message), wildcard);
+    }
+  }
+
+  @Test
+  void testATrustedOortSessionSubscribesToAWildcardChannel() {
+    bayeux.setOortTrusted(true);
+
+    for (String wildcard : List.of("/a/**", "/a/*", "/**", "/*")) {
+      assertTrue(policy.canSubscribe(bayeux, client, channel(wildcard), message), wildcard);
+    }
+  }
+
+  @Test
+  void testAnOortSessionOfAnUntrustedClusterCannotSubscribeToAWildcardChannel() {
+    for (String wildcard : List.of("/a/**", "/a/*", "/**", "/*")) {
+      assertFalse(policy.canSubscribe(bayeux, client, channel(wildcard), message), wildcard);
+    }
+    assertFalse(policy.canSubscribe(bayeux, client, channel("/a/b"), message));
   }
 
   @Test
@@ -213,5 +274,27 @@ class EXoSecurityPolicyTest {
     } finally {
       threads.shutdownNow();
     }
+  }
+
+  private ServerSession userSession() {
+    ServerSession user = mock(ServerSession.class);
+    when(user.getId()).thenReturn("userSessionId");
+    return user;
+  }
+
+  private ServerMessage userMessage(String userId) {
+    ServerMessage subscribe = mock(ServerMessage.class);
+    when(subscribe.get("exoId")).thenReturn(userId);
+    when(subscribe.get("exoToken")).thenReturn(bayeux.getUserToken(userId));
+    return subscribe;
+  }
+
+  private ServerChannel channel(String name) {
+    ChannelId id = new ChannelId(name);
+    ServerChannel serverChannel = mock(ServerChannel.class);
+    when(serverChannel.getChannelId()).thenReturn(id);
+    when(serverChannel.isWild()).thenReturn(id.isWild());
+    when(serverChannel.isDeepWild()).thenReturn(id.isDeepWild());
+    return serverChannel;
   }
 }
