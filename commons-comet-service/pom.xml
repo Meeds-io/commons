@@ -22,7 +22,7 @@
   <parent>
     <artifactId>commons</artifactId>
     <groupId>io.meeds.commons</groupId>
-    <version>8.0.x-SNAPSHOT</version>
+    <version>8.0.0-20261221</version>
   </parent>
   <artifactId>commons-comet-service</artifactId>
   <packaging>jar</packaging>
