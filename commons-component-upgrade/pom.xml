@@ -22,7 +22,7 @@
   <parent>
     <artifactId>commons</artifactId>
     <groupId>io.meeds.commons</groupId>
-    <version>8.0.x-SNAPSHOT</version>
+    <version>8.0.0-20261222</version>
   </parent>
   <artifactId>commons-component-upgrade</artifactId>
   <name>Meeds:: PLF:: Commons - Transparent Upgrade Framework</name>
