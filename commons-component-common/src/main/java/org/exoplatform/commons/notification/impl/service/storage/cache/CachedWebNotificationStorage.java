@@ -252,6 +252,8 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
 
   private void clearUserWebNotificationList(final String userId) {
     try {
+      // A list load running now may have read the database before this change: it must not cache the list it read
+      futureWebNotificationsCache.clearFutures();
       webNotificationsCache.select(new WebNotificationListsOfUserSelector(userId));
     } catch (Exception e) {
       throw new IllegalStateException("Can't update Notification Cache entries for user " + userId, e);

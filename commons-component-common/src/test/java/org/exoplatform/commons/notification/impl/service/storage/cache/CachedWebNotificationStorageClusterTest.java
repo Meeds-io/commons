@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -37,6 +38,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
@@ -100,6 +104,29 @@ class CachedWebNotificationStorageClusterTest {
     cluster.deliver();
 
     assertNull(first.lists.get(KEY));
+  }
+
+  @Test
+  void aListReadBeforeAChangeIsNotCachedWhenItsLoadEndsAfterIt() throws Exception {
+    Node node = new Node(cluster);
+    CountDownLatch databaseRead = new CountDownLatch(1);
+    CountDownLatch changed = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      List<NotificationInfo> readBeforeTheChange = List.of(NotificationInfo.instance().setId("1").to("john"));
+      databaseRead.countDown();
+      assertTrue(changed.await(10, TimeUnit.SECONDS));
+      return readBeforeTheChange;
+    }).when(node.jpaStorage).get(FILTER, 0, 10);
+
+    CompletableFuture<List<NotificationInfo>> load = CompletableFuture.supplyAsync(() -> node.storage.get(FILTER, 0, 10));
+    assertTrue(databaseRead.await(10, TimeUnit.SECONDS));
+    node.storage.markAllRead("john");
+    changed.countDown();
+    load.get(10, TimeUnit.SECONDS);
+
+    assertNull(node.lists.get(KEY));
+    node.storage.get(FILTER, 0, 10);
+    verify(node.jpaStorage, times(2)).get(FILTER, 0, 10);
   }
 
   /**
