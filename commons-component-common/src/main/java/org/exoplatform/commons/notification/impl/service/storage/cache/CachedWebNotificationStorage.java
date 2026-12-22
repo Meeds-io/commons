@@ -258,17 +258,12 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
     }
   }
 
-  private ListWebNotificationsData getWebNotificationsData(ListWebNotificationsKey key) {
-    ListWebNotificationsData data = this.webNotificationsCache.get(key);
-    if (data == null) {
-      data = new ListWebNotificationsData(key);
-      this.webNotificationsCache.put(key, data);
-    }
-    return data;
-  }
-
+  /**
+   * Builds the list to cache. It is not put here: the future cache puts it, once complete, on this node only. A put of
+   * the list before it is filled would send the cluster the hash of an empty list, which evicts the loaded one.
+   */
   private ListWebNotificationsData buildWebNotifDataIds(ListWebNotificationsKey key, List<NotificationInfo> notifications) {
-    ListWebNotificationsData data = getWebNotificationsData(key);
+    ListWebNotificationsData data = new ListWebNotificationsData(key);
     //
     for (int i = 0, len = notifications.size(); i < len; i++) {
       NotificationInfo notif = notifications.get(i);
