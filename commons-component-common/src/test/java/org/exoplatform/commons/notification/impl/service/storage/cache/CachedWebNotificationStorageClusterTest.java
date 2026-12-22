@@ -43,6 +43,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.stubbing.Answer;
 
 import org.exoplatform.commons.api.notification.model.NotificationInfo;
 import org.exoplatform.commons.api.notification.model.WebNotificationFilter;
@@ -129,6 +130,80 @@ class CachedWebNotificationStorageClusterTest {
     verify(node.jpaStorage, times(2)).get(FILTER, 0, 10);
   }
 
+  @Test
+  void aColdListReadsEachOfItsNotificationsOnceAndAWarmOneNone() throws Exception {
+    Node node = new Node(cluster);
+
+    node.storage.get(FILTER, 0, 10);
+    node.storage.get(FILTER, 0, 10);
+
+    verify(node.jpaStorage, times(1)).get(FILTER, 0, 10);
+    verify(node.jpaStorage, times(1)).get("1");
+    verify(node.jpaStorage, times(1)).get("2");
+  }
+
+  @Test
+  void theNotificationsReadByAListLoadBeforeAChangeAreNotServedAfterIt() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead listRead = new BlockedRead();
+    doAnswer(listRead.thenReturn(List.of(notification("1", false)), List.of(notification("1", true))))
+        .when(node.jpaStorage)
+        .get(FILTER, 0, 10);
+    when(node.jpaStorage.get("1")).thenReturn(notification("1", true));
+
+    markAllReadWhileLoading(node, listRead);
+
+    assertTrue(node.storage.get(FILTER, 0, 10).get(0).isRead());
+  }
+
+  @Test
+  void aNotificationReadBeforeAChangeIsNotCachedWhenItsLoadEndsAfterIt() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead notificationRead = new BlockedRead();
+    doAnswer(notificationRead.thenReturn(notification("1", false), notification("1", true))).when(node.jpaStorage).get("1");
+    when(node.jpaStorage.get(FILTER, 0, 10)).thenReturn(List.of(notification("1", false)));
+
+    markAllReadWhileLoading(node, notificationRead);
+
+    assertTrue(node.storage.get(FILTER, 0, 10).get(0).isRead());
+  }
+
+  private static void markAllReadWhileLoading(Node node, BlockedRead read) throws Exception {
+    CompletableFuture<List<NotificationInfo>> load = CompletableFuture.supplyAsync(() -> node.storage.get(FILTER, 0, 10));
+    assertTrue(read.done.await(10, TimeUnit.SECONDS));
+    node.storage.markAllRead("john");
+    read.release.countDown();
+    load.get(10, TimeUnit.SECONDS);
+  }
+
+  private static NotificationInfo notification(String id, boolean read) {
+    NotificationInfo notification = NotificationInfo.instance().setId(id).to("john");
+    notification.setRead(read);
+    return notification;
+  }
+
+  /**
+   * A database read whose first call returns what it read only once released, the next ones returning at once
+   */
+  private static class BlockedRead {
+
+    private final CountDownLatch done    = new CountDownLatch(1);
+
+    private final CountDownLatch release = new CountDownLatch(1);
+
+    Answer<Object> thenReturn(Object first, Object next) {
+      return invocation -> {
+        if (done.getCount() == 0) {
+          return next;
+        }
+        done.countDown();
+        assertTrue(release.await(10, TimeUnit.SECONDS));
+        return first;
+      };
+    }
+
+  }
+
   /**
    * A node of the cluster, with its own local caches and the same stored notifications
    */
@@ -146,8 +221,9 @@ class CachedWebNotificationStorageClusterTest {
     Node(Cluster cluster) {
       listCache = new AsyncInvalidationExoCache<>(cluster.newReplicatedCache());
       lists = (ExoCache) listCache;
-      when(jpaStorage.get(FILTER, 0, 10)).thenReturn(List.of(NotificationInfo.instance().setId("1").to("john"),
-                                                             NotificationInfo.instance().setId("2").to("john")));
+      when(jpaStorage.get(FILTER, 0, 10)).thenReturn(List.of(notification("1", false), notification("2", false)));
+      when(jpaStorage.get("1")).thenReturn(notification("1", false));
+      when(jpaStorage.get("2")).thenReturn(notification("2", false));
       storage = new CachedWebNotificationStorage(jpaStorage, cacheService(listCache));
     }
 

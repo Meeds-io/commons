@@ -244,6 +244,8 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
 
   private void clearUserWebNotifications(final String userId) {
     try {
+      // A notification load running now may have read the database before this change: it must not cache what it read
+      futureWebNotificationCache.clearFutures();
       webNotificationCache.select(new WebNotificationsOfUserSelector(userId));
     } catch (Exception e) {
       throw new IllegalStateException("Can't update Notifications List Cache entries for user " + userId, e);
@@ -263,6 +265,10 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
   /**
    * Builds the list to cache. It is not put here: the future cache puts it, once complete, on this node only. A put of
    * the list before it is filled would send the cluster the hash of an empty list, which evicts the loaded one.
+   * <p>
+   * The notifications are not cached here either: this load may have read them before a change, and they would be
+   * served unchanged after it. Each one is loaded on its own, through the single-notification future cache, when a
+   * read builds the page ({@link #buildNotifications}).
    */
   private ListWebNotificationsData buildWebNotifDataIds(ListWebNotificationsKey key, List<NotificationInfo> notifications) {
     ListWebNotificationsData data = new ListWebNotificationsData(key);
@@ -272,12 +278,6 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
       // handle the activity is NULL
       if (notif == null) {
         continue;
-      }
-      // Update single Nofification cache when the notification doesn't exit there yet
-      WebNotifInfoCacheKey webNotifKey = WebNotifInfoCacheKey.key(notif.getId());
-      NotificationInfo cachedNotificationInfo = webNotificationCache.get(webNotifKey);
-      if (cachedNotificationInfo == null) {
-        webNotificationCache.put(webNotifKey, notif);
       }
       // Insert notification at the end of list
       if (!data.contains(notif.getId())) {
