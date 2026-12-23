@@ -31,11 +31,24 @@ import org.exoplatform.commons.notification.impl.service.storage.cache.AbstractW
 public class ListWebNotificationsData extends AbstractWebNotifListData<ListWebNotificationsKey, String> implements Serializable {
   private static final long serialVersionUID = 8112235570835563995L;
 
+  /** The stamp the user of the list had before the store was read, null when the list has none **/
+  private final String      stamp;
+
   public ListWebNotificationsData(ListWebNotificationsKey listWebNotifInfosKey, List<String> list) {
     super(listWebNotifInfosKey, list);
+    this.stamp = null;
   }
   
   public ListWebNotificationsData(ListWebNotificationsKey listWebNotifInfosKey) {
+    this(listWebNotifInfosKey, (String) null);
+  }
+
+  public ListWebNotificationsData(ListWebNotificationsKey listWebNotifInfosKey, String stamp) {
     super(listWebNotifInfosKey);
+    this.stamp = stamp;
+  }
+
+  public String getStamp() {
+    return stamp;
   }
 }
