@@ -222,7 +222,8 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
 
     processInit(indexingQueueSorted);
     processDeleteAll(indexingQueueSorted);
-    processCUD(indexingQueueSorted);
+    Set<IndexingOperation> operationsToRequeue = new LinkedHashSet<>();
+    processCUD(indexingQueueSorted, operationsToRequeue);
 
     if (isInterrupted()) {
       throw new IllegalStateException("Indexing queue processing interrupted");
@@ -232,6 +233,7 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
     // timestamp older than the timestamp of
     // start of processing
     indexingOperationDAO.deleteAllIndexingOperationsHavingIdLessThanOrEqual(maxIndexingOperationId);
+    operationsToRequeue.forEach(indexingOperationDAO::create);
 
     // clear entity manager content after each bulk
     entityManagerService.getEntityManager().clear();
@@ -268,8 +270,11 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
    * Process all the Create / Update / Delete operations
    * 
    * @param indexingQueueSorted Temporary inMemory IndexingQueue
+   * @param operationsToRequeue filled with the update operations to queue again
+   *          once the current bulk is removed from the queue
    */
-  private void processCUD(Map<OperationType, Map<String, List<IndexingOperation>>> indexingQueueSorted) {
+  private void processCUD(Map<OperationType, Map<String, List<IndexingOperation>>> indexingQueueSorted,
+                          Set<IndexingOperation> operationsToRequeue) {
     // Initialize bulk request for CUD operations
     StringBuilder bulkRequest = new StringBuilder();
 
@@ -398,12 +403,29 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
         if (updateIndexingOperationsList == null || updateIndexingOperationsList.isEmpty()) {
           continue;
         }
+        // The content of a document is read when it is sent: one update per
+        // document is sent in a bulk
+        Set<String> updatedEntityIds = new HashSet<>();
         Iterator<IndexingOperation> updateIndexingOperationsIterator = updateIndexingOperationsList.iterator();
         while (updateIndexingOperationsIterator.hasNext()) {
           if (isInterrupted()) {
             return;
           }
           IndexingOperation updateIndexQueue = updateIndexingOperationsIterator.next();
+          if (!updatedEntityIds.add(updateIndexQueue.getEntityId())) {
+            // The update operations of a file, sent through the ingest pipeline,
+            // can be queued before its change is saved: a file with several of
+            // them is read once more by a next bulk, in case this one read it
+            // before the save
+            // Only a document which had several of them is queued again: a single
+            // one queued again would be queued at every bulk. A document sent in
+            // a bulk request is not queued again, and its other operations do not
+            // retry an update which failed
+            if (connector.isNeedIngestPipeline()) {
+              operationsToRequeue.add(new IndexingOperation(updateIndexQueue.getEntityId(), entityIndex, OperationType.UPDATE));
+            }
+            continue;
+          }
           try {
             if (connector.isNeedIngestPipeline()) {
               String singleRequestOperation =

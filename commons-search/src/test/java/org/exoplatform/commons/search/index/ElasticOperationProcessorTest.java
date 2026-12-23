@@ -660,5 +660,251 @@ public class ElasticOperationProcessorTest {
     verify(elasticIndexingClient, never()).sendCUDRequest(anyString());
   }
 
-}
+  @Test
+  public void process_ifSeveralUpdateOperationsOfOneDocument_oneBulkLineIsSent() {
+    // Given
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    stubUpdateRequestContent("1");
+    when(indexingOperationDAO.findAllFirst(anyInt())).thenReturn(new ArrayList<>(Arrays.asList(updateOperation("1", "post", 1),
+                                                                                               updateOperation("1", "post", 2),
+                                                                                               updateOperation("1", "post", 3))));
 
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then: one request for the document, and every row is removed
+    verify(elasticContentRequestBuilder, times(1)).getUpdateDocumentRequestContent(elasticIndexingServiceConnector, "1");
+    verify(elasticIndexingClient).sendCUDRequest("update 1\n");
+    verify(indexingOperationDAO).deleteAllIndexingOperationsHavingIdLessThanOrEqual(3L);
+  }
+
+  @Test
+  public void process_ifSeveralUpdateOperationsOfOnePipelineDocument_itIsSentOnceThenOnceByTheNextBulk() {
+    // Given
+    initPipelineConnector();
+    List<IndexingOperation> queue = initQueue(updateOperation("1", "post", 1),
+                                              updateOperation("1", "post", 2),
+                                              updateOperation("1", "post", 3));
+    when(elasticContentRequestBuilder.getCreatePipelineDocumentRequestContent(elasticIndexingServiceConnector,
+                                                                              "1")).thenReturn("former content", "new content");
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then: one request, and one update queued once the bulk is removed
+    verify(elasticIndexingClient).sendCreateDocOnPipeline("file_alias", "1", "file_pipeline", "former content");
+    InOrder order = inOrder(indexingOperationDAO);
+    order.verify(indexingOperationDAO).deleteAllIndexingOperationsHavingIdLessThanOrEqual(3L);
+    order.verify(indexingOperationDAO).create(any(IndexingOperation.class));
+    assertEquals(1, queue.size());
+    assertEquals("1", queue.get(0).getEntityId());
+    assertEquals("post", queue.get(0).getEntityIndex());
+    assertEquals(OperationType.UPDATE, queue.get(0).getOperation());
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then: the document is read again, and nothing is left
+    verify(elasticIndexingClient).sendCreateDocOnPipeline("file_alias", "1", "file_pipeline", "new content");
+    verify(elasticIndexingClient, times(2)).sendCreateDocOnPipeline(anyString(), anyString(), anyString(), anyString());
+    assertTrue(queue.isEmpty());
+  }
+
+  @Test
+  public void process_ifOneUpdateOperationOfAPipelineDocument_nothingIsQueuedAgain() {
+    // Given
+    initPipelineConnector();
+    List<IndexingOperation> queue = initQueue(updateOperation("1", "post", 1));
+    when(elasticContentRequestBuilder.getCreatePipelineDocumentRequestContent(elasticIndexingServiceConnector,
+                                                                              "1")).thenReturn("document 1");
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient).sendCreateDocOnPipeline("file_alias", "1", "file_pipeline", "document 1");
+    verify(indexingOperationDAO, never()).create(any(IndexingOperation.class));
+    assertTrue(queue.isEmpty());
+  }
+
+  @Test
+  public void process_ifSeveralUpdateOperationsOfOneBulkDocument_nothingIsQueuedAgain() {
+    // Given
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    stubUpdateRequestContent("1");
+    List<IndexingOperation> queue = initQueue(updateOperation("1", "post", 1), updateOperation("1", "post", 2));
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient).sendCUDRequest("update 1\n");
+    verify(indexingOperationDAO, never()).create(any(IndexingOperation.class));
+    assertTrue(queue.isEmpty());
+  }
+
+  @Test
+  public void process_ifDeleteAndCreateAmongUpdatesOfAPipelineDocument_nothingIsQueuedAgain() {
+    // Given
+    initPipelineConnector();
+    IndexingOperation delete = new IndexingOperation("1", "post", OperationType.DELETE);
+    delete.setId(2L);
+    IndexingOperation create = new IndexingOperation("1", "post", OperationType.CREATE);
+    create.setId(4L);
+    List<IndexingOperation> queue = initQueue(updateOperation("1", "post", 1),
+                                              delete,
+                                              updateOperation("1", "post", 3),
+                                              create,
+                                              updateOperation("1", "post", 5),
+                                              updateOperation("1", "post", 6));
+    when(elasticContentRequestBuilder.getCreatePipelineDocumentRequestContent(elasticIndexingServiceConnector,
+                                                                              "1")).thenReturn("document 1");
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then: the create is the only request reading the document
+    verify(elasticContentRequestBuilder, times(1)).getCreatePipelineDocumentRequestContent(elasticIndexingServiceConnector, "1");
+    verify(elasticContentRequestBuilder).getDeleteDocumentRequestContent(elasticIndexingServiceConnector, "1");
+    verify(indexingOperationDAO, never()).create(any(IndexingOperation.class));
+    assertTrue(queue.isEmpty());
+  }
+
+  @Test
+  public void process_ifPipelineSendFails_itIsSentAgainByTheNextBulk() {
+    // Given
+    initPipelineConnector();
+    List<IndexingOperation> queue = initQueue(updateOperation("1", "post", 1), updateOperation("1", "post", 2));
+    when(elasticContentRequestBuilder.getCreatePipelineDocumentRequestContent(elasticIndexingServiceConnector,
+                                                                              "1")).thenReturn("document 1");
+    doThrow(new IllegalStateException("Fake error")).doNothing()
+                                                    .when(elasticIndexingClient)
+                                                    .sendCreateDocOnPipeline("file_alias", "1", "file_pipeline", "document 1");
+
+    // When
+    elasticIndexingOperationProcessor.process();
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient, times(2)).sendCreateDocOnPipeline("file_alias", "1", "file_pipeline", "document 1");
+    assertTrue(queue.isEmpty());
+  }
+
+  @Test
+  public void process_ifUpdateOperationsOfTwoDocuments_oneLineEachInQueueOrder() {
+    // Given
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    stubUpdateRequestContent("1");
+    stubUpdateRequestContent("2");
+    when(indexingOperationDAO.findAllFirst(anyInt())).thenReturn(new ArrayList<>(Arrays.asList(updateOperation("2", "post", 1),
+                                                                                               updateOperation("1", "post", 2),
+                                                                                               updateOperation("2", "post", 3),
+                                                                                               updateOperation("1", "post", 4))));
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient).sendCUDRequest("update 2\nupdate 1\n");
+  }
+
+  @Test
+  public void process_ifSameDocumentIdInTwoConnectors_bothAreUpdated() {
+    // Given
+    elasticIndexingOperationProcessor.getConnectors().put("post1", elasticIndexingServiceConnector);
+    elasticIndexingOperationProcessor.getConnectors().put("post2", elasticIndexingServiceConnector);
+    stubUpdateRequestContent("1");
+    when(indexingOperationDAO.findAllFirst(anyInt())).thenReturn(new ArrayList<>(Arrays.asList(updateOperation("1", "post1", 1),
+                                                                                               updateOperation("1", "post2", 2))));
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient).sendCUDRequest("update 1\nupdate 1\n");
+  }
+
+  @Test
+  public void process_ifUpdatedDocumentFails_nextDocumentIsStillSent() {
+    // Given
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    doThrow(new IllegalStateException("Fake error")).when(elasticContentRequestBuilder)
+                                                    .getUpdateDocumentRequestContent(elasticIndexingServiceConnector, "1");
+    stubUpdateRequestContent("2");
+    when(indexingOperationDAO.findAllFirst(anyInt())).thenReturn(new ArrayList<>(Arrays.asList(updateOperation("1", "post", 1),
+                                                                                               updateOperation("1", "post", 2),
+                                                                                               updateOperation("2", "post", 3))));
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticContentRequestBuilder, times(1)).getUpdateDocumentRequestContent(elasticIndexingServiceConnector, "1");
+    verify(elasticIndexingClient).sendCUDRequest("update 2\n");
+  }
+
+  @Test
+  public void process_ifUpdateOperationQueuedAfterTheBulkIsRead_itIsSentByTheNextBulk() {
+    // Given: the second update of the document is queued once the first bulk
+    // has been read
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    elasticIndexingOperationProcessor.setBatchNumber(2);
+    stubUpdateRequestContent("1");
+    when(indexingOperationDAO.findAllFirst(2)).thenReturn(new ArrayList<>(Arrays.asList(updateOperation("1", "post", 1),
+                                                                                        updateOperation("1", "post", 2))),
+                                                          new ArrayList<>(Arrays.asList(updateOperation("1", "post", 3))));
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    InOrder order = inOrder(elasticIndexingClient, indexingOperationDAO);
+    order.verify(elasticIndexingClient).sendCUDRequest("update 1\n");
+    order.verify(indexingOperationDAO).deleteAllIndexingOperationsHavingIdLessThanOrEqual(2L);
+    order.verify(elasticIndexingClient).sendCUDRequest("update 1\n");
+    order.verify(indexingOperationDAO).deleteAllIndexingOperationsHavingIdLessThanOrEqual(3L);
+  }
+
+  private void initPipelineConnector() {
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.isNeedIngestPipeline()).thenReturn(true);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("file_alias");
+    when(elasticIndexingServiceConnector.getPipelineName()).thenReturn("file_pipeline");
+  }
+
+  /**
+   * Makes the DAO read, remove and add operations in an in-memory queue
+   * 
+   * @param operations the initial content of the queue
+   * @return the queue
+   */
+  private List<IndexingOperation> initQueue(IndexingOperation... operations) {
+    List<IndexingOperation> queue = new ArrayList<>(Arrays.asList(operations));
+    long[] lastId = { queue.stream().mapToLong(IndexingOperation::getId).max().orElse(0) };
+    lenient().when(indexingOperationDAO.findAllFirst(anyInt())).thenAnswer(invocation -> new ArrayList<>(queue));
+    lenient().doAnswer(invocation -> {
+      long maxId = invocation.getArgument(0);
+      queue.removeIf(operation -> operation.getId() <= maxId);
+      return null;
+    }).when(indexingOperationDAO).deleteAllIndexingOperationsHavingIdLessThanOrEqual(anyLong());
+    lenient().when(indexingOperationDAO.create(any(IndexingOperation.class))).thenAnswer(invocation -> {
+      IndexingOperation operation = invocation.getArgument(0);
+      operation.setId(++lastId[0]);
+      queue.add(operation);
+      return operation;
+    });
+    return queue;
+  }
+
+  private IndexingOperation updateOperation(String entityId, String entityIndex, long id) {
+    IndexingOperation operation = new IndexingOperation(entityId, entityIndex, OperationType.UPDATE);
+    operation.setId(id);
+    return operation;
+  }
+
+  private void stubUpdateRequestContent(String entityId) {
+    when(elasticContentRequestBuilder.getUpdateDocumentRequestContent(elasticIndexingServiceConnector,
+                                                                      entityId)).thenReturn("update " + entityId + "\n");
+  }
+
+}
