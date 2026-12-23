@@ -22,6 +22,9 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -34,12 +37,29 @@ import org.exoplatform.commons.notification.impl.jpa.web.JPAWebNotificationStora
 import org.exoplatform.commons.notification.impl.service.storage.cache.model.*;
 import org.exoplatform.services.cache.*;
 
+import io.meeds.common.TransactionCallbacks;
+
+/**
+ * Caches the web notifications, their lists and their counts.
+ * <p>
+ * A change of a user's notifications evicts by key only: it removes the user's stamp, on every node, whatever the
+ * caches hold. A list or a notification is cached with the stamp its recipient had before the store was read, and is
+ * served while that stamp is still the recipient's. Otherwise it is loaded again, and replaced under its key. Once the
+ * removal of the stamp reached a node, this node no longer serves a list or a notification whose load overlapped the
+ * change. The counts have no stamp: one that is being loaded during a change may be cached after it.
+ * <p>
+ * A stamp belongs to one node: it is created by the first read that finds none, and never sent. A stamp the cache
+ * evicts costs its user a reload. The stamps are in the cache of the lists, where the read of a page adds one entry,
+ * not in the cache of the notifications, where it adds one for each notification of the page.
+ */
 public class CachedWebNotificationStorage implements WebNotificationStorage {
   //
   private static final String WEB_NOTIFICATION_CACHING_NAME = "commons.WebNotificationCache";
   private static final String LIST_WEB_NOTIFICATION_CACHING_NAME = "commons.WebNotificationsCache";
   private static final String WEB_NOTIFICATION_COUNT_CACHING_NAME = "commons.WebNotificationCountCache";
   private static final String WEB_NOTIFICATION_BY_PLUGIN_COUNT_CACHING_NAME = "commons.WebNotificationCountByPluginCache";
+  // Names the key of a user's stamp among the lists: no notification has such a parameter, and no list filters on it
+  private static final String STAMP_PARAMETER = NotificationInfo.PREFIX_ID + "Stamp";
   //
   private final ExoCache<WebNotifInfoCacheKey, NotificationInfo> webNotificationCache;
   private final ExoCache<WebNotifInfoCacheKey, IntegerData> webNotificationCountCache;
@@ -96,7 +116,11 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
   @Override
   public void updateNotificationParameters(String notificationId, Map<String, String> ownerParameters) {
     storage.updateNotificationParameters(notificationId, ownerParameters);
-    futureWebNotificationCache.remove(WebNotifInfoCacheKey.key(notificationId));
+    String userId = getRecipient(notificationId);
+    clearWebNotificationCache(notificationId);
+    if (userId != null) {
+      clearStamp(userId);
+    }
   }
 
   @Override
@@ -128,11 +152,14 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
     final ListWebNotificationsKey key = new ListWebNotificationsKey(filter,
                                                                     offset,
                                                                     limit);
-    ListWebNotificationsData keys = futureWebNotificationsCache.get(() -> {
-      List<NotificationInfo> got = storage.get(filter, offset, limit);
-      return buildWebNotifDataIds(key, got);
-    }, key);
-    return buildNotifications(keys);
+    String userId = filter.getUserId();
+    String stamp = getStamp(userId);
+    ListWebNotificationsData keys = read(webNotificationsCache,
+                                         futureWebNotificationsCache,
+                                         key,
+                                         data -> stamp.equals(data.getStamp()),
+                                         () -> buildWebNotifDataIds(key, storage.get(filter, offset, limit), stamp));
+    return buildNotifications(keys, userId, stamp);
   }
 
   @Override
@@ -145,19 +172,17 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
     storage.remove(notificationId);
     //
     clearWebNotificationCache(notificationId);
-    //clear badge number in for notification's TO user.
-    clearWebNotificationCountCache(notification.getTo());
-
-    // Clear cache notifications Lists for user
-    clearUserWebNotificationList(notification.getTo());
+    updateCacheByUser(notification.getTo());
     return true;
   }
 
   @Override
   public NotificationInfo get(final String notificationId) {
-    WebNotifInfoCacheKey key = WebNotifInfoCacheKey.key(notificationId);
-    NotificationInfo notificationInfo = futureWebNotificationCache.get(() -> storage.get(notificationId), key);
-    return notificationInfo == null ? null : notificationInfo.clone();
+    // Only the notification names its recipient: one this node does not hold yet is cached without a stamp, and the
+    // next read loads it again under the stamp of the recipient it names
+    NotificationInfo cached = webNotificationCache.get(WebNotifInfoCacheKey.key(notificationId));
+    String userId = cached == null ? null : cached.getTo();
+    return getNotification(notificationId, userId, cached == null ? null : getStamp(userId));
   }
 
   public NotificationInfo getUnreadNotification(String pluginId, String activityId, String owner) {
@@ -166,10 +191,11 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
 
   @Override
   public boolean remove(String userId, long seconds) {
-    clearWebNotificationCountCache(userId);
-    updateCacheByUser(userId);
-    //
-    return storage.remove(userId, seconds);
+    try {
+      return storage.remove(userId, seconds);
+    } finally {
+      updateCacheByUser(userId);
+    }
   }
 
   @Override
@@ -225,53 +251,124 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
   }
 
   private void updateRead(String notificationId) {
-    WebNotifInfoCacheKey key = WebNotifInfoCacheKey.key(notificationId);
-    NotificationInfo infoData = webNotificationCache.get(key);
-    if (infoData == null) {
+    String userId = getRecipient(notificationId);
+    if (userId != null) {
+      updateCacheByUser(userId);
+    }
+  }
+
+  /**
+   * Gets the user a notification was sent to, null when there is no such notification
+   */
+  private String getRecipient(String notificationId) {
+    NotificationInfo notification = webNotificationCache.get(WebNotifInfoCacheKey.key(notificationId));
+    if (notification == null) {
       // Another node may hold the notification and the lists of its recipient, whom the store names
-      infoData = storage.get(notificationId);
+      notification = storage.get(notificationId);
     }
-    if (infoData != null) {
-      updateCacheByUser(infoData.getTo());
-    }
+    return notification == null ? null : notification.getTo();
   }
 
   private void updateCacheByUser(final String userId) {
-    clearUserWebNotificationList(userId);
-    clearUserWebNotifications(userId);
+    clearStamp(userId);
     clearWebNotificationCountCache(userId);
   }
 
-  private void clearUserWebNotifications(final String userId) {
-    try {
-      // A notification load running now may have read the database before this change: it must not cache what it read
-      futureWebNotificationCache.clearFutures();
-      webNotificationCache.select(new WebNotificationsOfUserSelector(userId));
-    } catch (Exception e) {
-      throw new IllegalStateException("Can't update Notifications List Cache entries for user " + userId, e);
-    }
+  private void clearStamp(String userId) {
+    evict(() -> webNotificationsCache.remove(stampKey(userId)));
   }
 
-  private void clearUserWebNotificationList(final String userId) {
-    try {
-      // A list load running now may have read the database before this change: it must not cache the list it read
-      futureWebNotificationsCache.clearFutures();
-      webNotificationsCache.select(new WebNotificationListsOfUserSelector(userId));
-    } catch (Exception e) {
-      throw new IllegalStateException("Can't update Notification Cache entries for user " + userId, e);
+  /**
+   * Evicts now, and again once the transaction of this thread completes, when there is one: another thread that reads
+   * before the commit caches the former state again.
+   */
+  private static void evict(Runnable eviction) {
+    eviction.run();
+    TransactionCallbacks.afterCompletion(eviction);
+  }
+
+  /**
+   * Gets the stamp of a user on this node, a new one when it has none. A load takes it before it reads the store: a
+   * change evicted since then has removed it, so that what the load read is not served any more.
+   */
+  private String getStamp(String userId) {
+    ListWebNotificationsKey key = stampKey(userId);
+    ListWebNotificationsData stamped = webNotificationsCache.get(key);
+    if (stamped == null) {
+      stamped = new ListWebNotificationsData(key, UUID.randomUUID().toString());
+      webNotificationsCache.putLocal(key, stamped);
     }
+    return stamped.getStamp();
+  }
+
+  private static ListWebNotificationsKey stampKey(String userId) {
+    return new ListWebNotificationsKey(new WebNotificationFilter(userId).setParameter(STAMP_PARAMETER, ""), 0, 0);
+  }
+
+  /**
+   * Reads a value through its future cache. A value that this call loaded is served as is: the store was read after the
+   * call. Another one, cached or loaded by a call this one joined, is served only when it is current for the reader.
+   * Otherwise it is evicted from this node and loaded once more. When a load older than the reader is joined again, the
+   * store is read without the cache.
+   *
+   * @param current whether a value that another call loaded may be served to this one
+   */
+  private static <K extends CacheKey, V extends Serializable> V read(ExoCache<K, V> cache,
+                                                                     FutureExoCache<K, V, ServiceContext<V>> futureCache,
+                                                                     K key,
+                                                                     Predicate<V> current,
+                                                                     ServiceContext<V> loader) {
+    AtomicBoolean loaded = new AtomicBoolean();
+    ServiceContext<V> ownLoad = () -> {
+      loaded.set(true);
+      return loader.execute();
+    };
+    V value = futureCache.get(ownLoad, key);
+    if (loaded.get() || (value != null && current.test(value))) {
+      return value;
+    }
+    cache.removeLocal(key);
+    value = futureCache.get(ownLoad, key);
+    if (loaded.get() || (value != null && current.test(value))) {
+      return value;
+    }
+    return loader.execute();
+  }
+
+  /**
+   * @param userId the user whose notification it is, null when not known
+   * @param stamp the stamp of this user, null when not known
+   */
+  private NotificationInfo getNotification(String notificationId, String userId, String stamp) {
+    NotificationInfo notification = read(webNotificationCache,
+                                         futureWebNotificationCache,
+                                         WebNotifInfoCacheKey.key(notificationId),
+                                         info -> stamp != null && info instanceof StampedNotificationInfo stamped
+                                             && stamp.equals(stamped.getStamp()),
+                                         () -> loadNotification(notificationId, userId, stamp));
+    return notification == null ? null : notification.clone();
+  }
+
+  private NotificationInfo loadNotification(String notificationId, String userId, String stamp) {
+    NotificationInfo notification = storage.get(notificationId);
+    if (notification == null) {
+      return null;
+    }
+    // The changes of a notification remove the stamp of its recipient, and of no one else
+    return new StampedNotificationInfo(notification, StringUtils.equals(userId, notification.getTo()) ? stamp : null);
   }
 
   /**
    * Builds the list to cache. It is not put here: the future cache puts it, once complete, on this node only. A put of
    * the list before it is filled would send the cluster the hash of an empty list, which evicts the loaded one.
    * <p>
-   * The notifications are not cached here either: this load may have read them before a change, and they would be
-   * served unchanged after it. Each one is loaded on its own, through the single-notification future cache, when a
-   * read builds the page ({@link #buildNotifications}).
+   * The notifications are not cached here either. Each one is loaded on its own, through the single-notification future
+   * cache, when a read builds the page ({@link #buildNotifications}).
    */
-  private ListWebNotificationsData buildWebNotifDataIds(ListWebNotificationsKey key, List<NotificationInfo> notifications) {
-    ListWebNotificationsData data = new ListWebNotificationsData(key);
+  private ListWebNotificationsData buildWebNotifDataIds(ListWebNotificationsKey key,
+                                                        List<NotificationInfo> notifications,
+                                                        String stamp) {
+    ListWebNotificationsData data = new ListWebNotificationsData(key, stamp);
     //
     for (int i = 0, len = notifications.size(); i < len; i++) {
       NotificationInfo notif = notifications.get(i);
@@ -287,10 +384,10 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
     return data;
   }
   
-  private List<NotificationInfo> buildNotifications(ListWebNotificationsData data) {
+  private List<NotificationInfo> buildNotifications(ListWebNotificationsData data, String userId, String stamp) {
     List<NotificationInfo> notifications = new ArrayList<>();
     for (String id : data.getList()) {
-      NotificationInfo a = get(id);
+      NotificationInfo a = getNotification(id, userId, stamp);
       if (a != null) {
         notifications.add(a);
       }
@@ -304,8 +401,10 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
    */
   private void clearWebNotificationCountCache(String userId) {
     WebNotifInfoCacheKey key = WebNotifInfoCacheKey.key(userId);
-    webNotificationCountCache.remove(key);
-    webNotificationCountByPluginCache.remove(key);
+    evict(() -> {
+      webNotificationCountCache.remove(key);
+      webNotificationCountByPluginCache.remove(key);
+    });
   }
 
   /**
