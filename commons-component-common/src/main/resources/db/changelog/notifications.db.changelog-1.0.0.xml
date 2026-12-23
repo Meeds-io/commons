@@ -317,4 +317,17 @@
       </rollback>
     </changeSet>
 
+    <!-- EXO-94753: a member's web notifications are counted and listed by receiver -->
+    <changeSet author="notifications" id="1.0.0-exo-94753-01">
+      <preConditions onFail="MARK_RAN">
+        <not>
+          <indexExists tableName="NTF_WEB_NOTIFS_USERS" indexName="IDX_NTF_WEB_NOTIFS_USERS_01" />
+        </not>
+      </preConditions>
+      <createIndex tableName="NTF_WEB_NOTIFS_USERS" indexName="IDX_NTF_WEB_NOTIFS_USERS_01">
+        <column name="RECEIVER" />
+        <column name="RESET_NUMBER_BADGE" />
+      </createIndex>
+    </changeSet>
+
 </databaseChangeLog>
