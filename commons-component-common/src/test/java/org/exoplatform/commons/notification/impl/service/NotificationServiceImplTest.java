@@ -71,6 +71,7 @@ import org.exoplatform.commons.notification.NotificationContextFactory;
 import org.exoplatform.commons.persistence.impl.EntityManagerService;
 import org.exoplatform.commons.utils.CommonsUtils;
 import org.exoplatform.commons.utils.ListAccess;
+import org.exoplatform.container.component.ComponentRequestLifecycle;
 import org.exoplatform.services.listener.ListenerService;
 import org.exoplatform.services.organization.OrganizationService;
 import org.exoplatform.services.organization.User;
@@ -93,7 +94,7 @@ class NotificationServiceImplTest {
   @Mock(answer = Answers.RETURNS_DEEP_STUBS)
   private NotificationContextFactory    notificationContextFactory;
 
-  @Mock(answer = Answers.RETURNS_DEEP_STUBS)
+  @Mock(answer = Answers.RETURNS_DEEP_STUBS, extraInterfaces = ComponentRequestLifecycle.class)
   private OrganizationService           organizationService;
 
   @Mock
@@ -130,6 +131,8 @@ class NotificationServiceImplTest {
 
   private NotificationServiceImpl       notificationService;
 
+  private ComponentRequestLifecycle     identityTransaction;
+
   @BeforeEach
   void setUp() throws Exception {
     commonsUtils = mockStatic(CommonsUtils.class);
@@ -157,6 +160,8 @@ class NotificationServiceImplTest {
     when(completionService.isPoolThread()).thenReturn(true);
     when(entityManagerService.getEntityManager()).thenReturn(entityManager);
     when(entityManager.getTransaction()).thenReturn(transaction);
+    identityTransaction = (ComponentRequestLifecycle) organizationService;
+    when(identityTransaction.isStarted(any())).thenReturn(true);
 
     notificationService = new NotificationServiceImpl(channelManager,
                                                       userSettingService,
@@ -369,6 +374,38 @@ class NotificationServiceImplTest {
   }
 
   /**
+   * The identity transaction is ended and begun again after each page, once
+   * every channel handled it.
+   */
+  @Test
+  void testSendAllRestartsTheIdentityTransactionAfterEachPage() throws Exception {
+    notificationService.process(sendAllNotification());
+
+    InOrder inOrder = inOrder(webLifecycle, identityTransaction);
+    for (int offset = 0; offset < USERS_COUNT; offset += 100) {
+      inOrder.verify(webLifecycle).process(any(NotificationContext.class), eq(page(offset)));
+      inOrder.verify(identityTransaction).endRequest(any());
+      inOrder.verify(identityTransaction).startRequest(any());
+    }
+    verify(identityTransaction, times(3)).endRequest(any());
+    verify(identityTransaction, times(3)).startRequest(any());
+  }
+
+  /**
+   * Nothing was read from the identity store: there is no transaction to end.
+   */
+  @Test
+  void testSendAllBeginsNoIdentityTransactionWhenNoneIsActive() throws Exception {
+    when(identityTransaction.isStarted(any())).thenReturn(false);
+
+    notificationService.process(sendAllNotification());
+
+    verify(webLifecycle, times(3)).process(any(NotificationContext.class), any(String[].class));
+    verify(identityTransaction, never()).endRequest(any());
+    verify(identityTransaction, never()).startRequest(any());
+  }
+
+  /**
    * A clear would discard the pending changes of a transaction still active.
    */
   @Test
@@ -382,8 +419,8 @@ class NotificationServiceImplTest {
   }
 
   /**
-   * Outside the notification pool, the EntityManager belongs to the caller of
-   * the notification.
+   * Outside the notification pool, the EntityManager and the identity
+   * transaction belong to the caller of the notification.
    */
   @Test
   void testSendAllOutsideThePoolLeavesThePersistenceContext() throws Exception {
@@ -393,6 +430,7 @@ class NotificationServiceImplTest {
 
     verify(webLifecycle, times(3)).process(any(NotificationContext.class), any(String[].class));
     verify(entityManager, never()).clear();
+    verify(identityTransaction, never()).endRequest(any());
   }
 
   /**
@@ -539,20 +577,24 @@ class NotificationServiceImplTest {
 
   /**
    * Many explicit recipients, the members of a large space, go page by page to
-   * every channel, with the persistence context emptied after each page.
+   * every channel, with the persistence context emptied and the identity
+   * transaction ended and begun again after each page.
    */
   @Test
   void testExplicitRecipientsGoPageByPageToEveryChannel() throws Exception {
     notificationService.process(NotificationInfo.instance().key(PLUGIN_ID).to(USERS));
 
-    InOrder inOrder = inOrder(mailLifecycle, webLifecycle, entityManager);
+    InOrder inOrder = inOrder(mailLifecycle, webLifecycle, entityManager, identityTransaction);
     for (int offset = 0; offset < USERS_COUNT; offset += 100) {
       String[] page = page(offset);
       inOrder.verify(mailLifecycle).process(any(NotificationContext.class), eq(page));
       inOrder.verify(webLifecycle).process(any(NotificationContext.class), eq(page));
       inOrder.verify(entityManager).clear();
+      inOrder.verify(identityTransaction).endRequest(any());
+      inOrder.verify(identityTransaction).startRequest(any());
     }
     verify(entityManager, times(3)).clear();
+    verify(identityTransaction, times(3)).endRequest(any());
   }
 
   @Test

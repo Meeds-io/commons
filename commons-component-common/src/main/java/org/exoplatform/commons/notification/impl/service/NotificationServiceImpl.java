@@ -50,6 +50,9 @@ import org.exoplatform.commons.notification.impl.NotificationContextImpl;
 import org.exoplatform.commons.persistence.impl.EntityManagerService;
 import org.exoplatform.commons.utils.CommonsUtils;
 import org.exoplatform.commons.utils.ListAccess;
+import org.exoplatform.container.ExoContainer;
+import org.exoplatform.container.ExoContainerContext;
+import org.exoplatform.container.component.ComponentRequestLifecycle;
 import org.exoplatform.services.listener.ListenerService;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
@@ -298,10 +301,10 @@ public class NotificationServiceImpl extends AbstractService implements Notifica
 
   /**
    * Hands one page of recipients to every remaining channel in turn, then
-   * empties the persistence context. Each channel starts from the notification
-   * itself: a lifecycle leaves its last per-recipient clone in the shared
-   * context. A channel that fails is removed from the remaining channels: it is
-   * not given the next pages.
+   * releases what the thread has loaded for them. Each channel starts from the
+   * notification itself: a lifecycle leaves its last per-recipient clone in the
+   * shared context. A channel that fails is removed from the remaining channels:
+   * it is not given the next pages.
    *
    * @return the last error a channel raised on this page, null if none did
    */
@@ -324,7 +327,7 @@ public class NotificationServiceImpl extends AbstractService implements Notifica
         }
       }
     }
-    clearPersistenceContext();
+    releaseLoadedEntities();
     return error;
   }
 
@@ -333,21 +336,43 @@ public class NotificationServiceImpl extends AbstractService implements Notifica
   }
 
   /**
-   * Detaches what the kernel EntityManager of the thread has loaded so far. Each
+   * Releases what the thread has loaded so far from the two stores, which
+   * otherwise grows with every recipient, and so does the cost of each next
+   * read. Done only on a thread of the notification pool, whose task begins and
+   * ends its own request lifecycle and so owns the EntityManager and the
+   * identity transaction.
+   */
+  private void releaseLoadedEntities() {
+    if (completionService.isPoolThread()) {
+      clearPersistenceContext();
+      restartIdentityTransaction();
+    }
+  }
+
+  /**
+   * Detaches what the kernel EntityManager of the thread has loaded. Each
    * transactional read of a user's settings commits, and each commit
-   * dirty-checks every entity of the persistence context: without this, the
-   * context grows with every recipient, and so does the cost of each next
-   * read. Done only on a thread of the notification pool, whose task
-   * begins and ends its own request lifecycle and so owns the EntityManager,
-   * and only outside a transaction, whose pending changes a clear would discard.
+   * dirty-checks every entity of the persistence context. Done only outside a
+   * transaction, whose pending changes a clear would discard.
    */
   private void clearPersistenceContext() {
-    if (!completionService.isPoolThread()) {
-      return;
-    }
     EntityManager entityManager = entityManagerService.getEntityManager();
     if (entityManager != null && !entityManager.getTransaction().isActive()) {
       entityManager.clear();
+    }
+  }
+
+  /**
+   * Ends the identity transaction of the thread, and its session with it, then
+   * begins a new one. Each query of the identity store dirty-checks every user
+   * its session has loaded, and the session lasts as long as the transaction.
+   */
+  private void restartIdentityTransaction() {
+    ExoContainer container = ExoContainerContext.getCurrentContainer();
+    if (organizationService instanceof ComponentRequestLifecycle identityTransaction
+        && identityTransaction.isStarted(container)) {
+      identityTransaction.endRequest(container);
+      identityTransaction.startRequest(container);
     }
   }
 
