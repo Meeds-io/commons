@@ -339,12 +339,18 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
         if (createIndexingOperationsList == null || createIndexingOperationsList.isEmpty()) {
           continue;
         }
+        // The content of a document is read when it is sent: one creation per
+        // document is sent in a bulk
+        Set<String> createdEntityIds = new HashSet<>();
         Iterator<IndexingOperation> createIndexingOperationsIterator = createIndexingOperationsList.iterator();
         while (createIndexingOperationsIterator.hasNext()) {
           if (isInterrupted()) {
             return;
           }
           IndexingOperation createIndexQueue = createIndexingOperationsIterator.next();
+          if (!createdEntityIds.add(createIndexQueue.getEntityId())) {
+            continue;
+          }
           try {
             if (connector.isNeedIngestPipeline()) {
               String singleRequestOperation =
