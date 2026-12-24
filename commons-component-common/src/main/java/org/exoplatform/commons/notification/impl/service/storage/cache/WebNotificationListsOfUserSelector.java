@@ -25,6 +25,9 @@ import org.exoplatform.services.cache.ObjectCacheInfo;
 
 /**
  * Selects the lists of the web notifications of a user, which are removed from every node of a cluster.
+ * <p>
+ * No change selects here, see {@link CachedWebNotificationStorage}. The nodes of a version that selects on each change
+ * send it to the nodes they share a cluster with during a rolling restart, which need this class to read it.
  */
 public class WebNotificationListsOfUserSelector extends
                                                 ClusterCachedObjectSelector<ListWebNotificationsKey, ListWebNotificationsData> {

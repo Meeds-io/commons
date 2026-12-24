@@ -29,8 +29,11 @@ import org.exoplatform.commons.api.notification.service.storage.WebNotificationS
 import org.exoplatform.commons.notification.BaseNotificationTestCase;
 import org.exoplatform.commons.notification.impl.service.storage.cache.CachedWebNotificationStorage;
 import org.exoplatform.commons.notification.impl.service.storage.cache.model.*;
+import org.exoplatform.commons.persistence.impl.EntityManagerService;
 import org.exoplatform.services.cache.CacheService;
 import org.exoplatform.services.cache.ExoCache;
+
+import jakarta.persistence.EntityTransaction;
 
 public class CachedWebNotificationStorageTest extends BaseNotificationTestCase {
   protected WebNotificationStorage cachedStorage;
@@ -160,40 +163,58 @@ public class CachedWebNotificationStorageTest extends BaseNotificationTestCase {
     assertTrue(notifInfo.isRead());
   }
 
-  public void testReadOfANotificationThisNodeDidNotLoadEvictsTheListsOfItsRecipient() throws Exception {
-    ListWebNotificationsKey listKey = loadListWithoutItsNotification("read-elsewhere");
+  public void testReadOfANotificationThisNodeDidNotLoadReachesTheListsOfItsRecipient() throws Exception {
+    WebNotificationFilter unread = new WebNotificationFilter("read-elsewhere", false);
+    unread.setIsRead(false);
+    String notificationId = loadListWithoutItsNotification(unread);
 
-    cachedStorage.markRead(notificationOf(listKey));
+    cachedStorage.markRead(notificationId);
+    restartTransaction();
 
-    assertNull(exoWebNotificationsCache.get(listKey));
+    assertEquals(0, cachedStorage.get(unread, 0, 10).size());
   }
 
-  public void testHidePopoverOfANotificationThisNodeDidNotLoadEvictsTheListsOfItsRecipient() throws Exception {
-    ListWebNotificationsKey listKey = loadListWithoutItsNotification("hidden-elsewhere");
+  public void testHidePopoverOfANotificationThisNodeDidNotLoadReachesTheListsOfItsRecipient() throws Exception {
+    WebNotificationFilter onPopover = new WebNotificationFilter("hidden-elsewhere", true);
+    String notificationId = loadListWithoutItsNotification(onPopover);
 
-    cachedStorage.hidePopover(notificationOf(listKey));
+    cachedStorage.hidePopover(notificationId);
+    restartTransaction();
 
-    assertNull(exoWebNotificationsCache.get(listKey));
+    assertEquals(0, cachedStorage.get(onPopover, 0, 10).size());
   }
 
   /**
-   * Loads the list of the notifications of a user, then drops its notification from this node's cache, as on a node
-   * where another one loaded it
+   * Loads a list of a user that holds a new notification, then drops this notification from this node's cache, as on a
+   * node where another one loaded it
    */
-  private ListWebNotificationsKey loadListWithoutItsNotification(String userId) {
-    userIds.add(userId);
-    NotificationInfo info = makeWebNotificationInfo(userId);
+  private String loadListWithoutItsNotification(WebNotificationFilter filter) {
+    userIds.add(filter.getUserId());
+    NotificationInfo info = makeWebNotificationInfo(filter.getUserId());
     cachedStorage.save(info);
-    WebNotificationFilter filter = new WebNotificationFilter(userId, false);
     assertEquals(1, cachedStorage.get(filter, 0, 10).size());
-    ListWebNotificationsKey listKey = new ListWebNotificationsKey(filter, 0, 10);
-    assertNotNull(exoWebNotificationsCache.get(listKey));
+    assertNotNull(exoWebNotificationsCache.get(new ListWebNotificationsKey(filter, 0, 10)));
     exoWebNotificationCache.removeLocal(WebNotifInfoCacheKey.key(info.getId()));
-    return listKey;
+    return info.getId();
   }
 
-  private String notificationOf(ListWebNotificationsKey listKey) {
-    return String.valueOf(exoWebNotificationsCache.get(listKey).getList().get(0));
+  public void testAChangeEvictsAgainOnceTheTransactionItIsMadeInCommits() {
+    String userId = "read-in-transaction";
+    userIds.add(userId);
+    cachedStorage.save(makeWebNotificationInfo(userId));
+    EntityTransaction transaction = getService(EntityManagerService.class).getEntityManager().getTransaction();
+    transaction.begin();
+    int cachedBeforeTheCommit;
+    try {
+      cachedStorage.markAllRead(userId);
+      assertEquals(1, cachedStorage.get(new WebNotificationFilter(userId), 0, 10).size());
+      cachedBeforeTheCommit = exoWebNotificationsCache.getCacheSize();
+    } finally {
+      transaction.commit();
+    }
+
+    // The list stays, without the stamp of its user
+    assertEquals(cachedBeforeTheCommit - 1, exoWebNotificationsCache.getCacheSize());
   }
 
   public void testMarkAllRead() {
