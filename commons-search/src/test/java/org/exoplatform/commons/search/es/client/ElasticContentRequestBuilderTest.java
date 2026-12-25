@@ -97,7 +97,7 @@ public class ElasticContentRequestBuilderTest {
     // Then
     String[] lines = request.split("\n");
     JSONObject parsedRequestLine1 = (JSONObject) JSONValue.parseWithException(lines[0]);
-    JSONObject create = (JSONObject) parsedRequestLine1.get("create");
+    JSONObject create = (JSONObject) parsedRequestLine1.get("index");
     assertThat((String) create.get("_id"), is("1"));
     assertThat((String) create.get("_index"), is("test"));
     JSONObject parsedRequestLine2 = (JSONObject) JSONValue.parseWithException(lines[1]);
@@ -111,6 +111,24 @@ public class ElasticContentRequestBuilderTest {
     assertTrue(permissions.contains("goleador"));
     assertThat((Long) parsedRequestLine2.get("lastUpdatedDate"), is(601171200000L));
     assertThat((String) parsedRequestLine2.get("url"), is("MyUrlBaby"));
+  }
+
+  /**
+   * The index action with no operation type nor version condition replaces the
+   * document the index already holds under that id, where the create action is
+   * refused with a version conflict.
+   */
+  @Test
+  public void getCreateDocumentRequestContent_ifDocumentAlreadyIndexed_shouldReplaceItRatherThanBeRefused() throws ParseException,
+                                                                                                           org.json.simple.parser.ParseException {
+    // Given
+    initDocumentMock();
+    // When
+    String request = elasticContentRequestBuilder.getCreateDocumentRequestContent(elasticIndexingServiceConnector, "1");
+    // Then
+    JSONObject actionLine = (JSONObject) JSONValue.parseWithException(request.split("\n")[0]);
+    assertEquals(Set.of("index"), actionLine.keySet());
+    assertEquals(Set.of("_index", "_id"), ((JSONObject) actionLine.get("index")).keySet());
   }
 
   @Test
