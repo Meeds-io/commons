@@ -52,9 +52,9 @@ class OortSecretResolver {
 
   /**
    * How long after it was stored a value may still be replaced by the store of
-   * a node that started at the same time: a node that finds a value as young
-   * reads it again once the stores landed. Far above the clock skew a cluster
-   * tolerates.
+   * a node that started at the same time, one of an earlier version or one that
+   * found a blank value: a node that finds a value as young reads it again once
+   * the stores landed. Far above the clock skew a cluster tolerates.
    */
   static final long         STORE_WINDOW_MILLIS = 60_000;
 
@@ -100,20 +100,21 @@ class OortSecretResolver {
   /**
    * @param configuredSecret the secret the deployment configured, if any
    * @return the configured secret when it is the deployment's own, else the
-   *         stored shared secret, stored first when no node did. Nodes that
-   *         start at the same time may each store one: a store that finds no
-   *         value inserts one, and all such inserts but one fail, while a store
-   *         that finds one replaces it, so a node may find the value one of
-   *         them stored before another's store lands. A node that stored, or
-   *         tried to, or that found a value stored less than
-   *         {@link #STORE_WINDOW_MILLIS} ago,
-   *         waits for the stores to land and reads the database again, so that
-   *         every node keeps the value the database kept. A node that finds an
-   *         older value keeps it at once, with no wait. A value the store
-   *         cannot read, that the codec refuses, or that decodes to no own
-   *         secret is never replaced: the node resolves no secret instead. The
-   *         codec does not refuse every value encoded under another key, but the
-   *         nodes of a cluster share one key.
+   *         stored shared secret, stored first when no node did. A secret is
+   *         stored only where no value is stored: the database keeps the first
+   *         one, however late another node writes, and the value returned is the
+   *         one read back from the database. A blank value holds no secret: each
+   *         node that finds it replaces it. A node that stored, or tried to, or
+   *         that found a value stored less than {@link #STORE_WINDOW_MILLIS} ago,
+   *         waits and reads the database again. A node that finds an older value
+   *         keeps it at once, with no wait. A value the store cannot read, that
+   *         the codec refuses, or that decodes to no own secret is never
+   *         replaced: the node resolves no secret instead. The codec does not
+   *         refuse every value encoded under another key, but the nodes of a
+   *         cluster share one key.
+   *         <p>
+   *         The wait is for the stores that replace a value: the one of a node of
+   *         an earlier version, and the one of a node that found a blank value.
    *         <p>
    *         The wait is a blocking {@link Thread#sleep(long)} of the calling
    *         thread: called from the Oort configuration of the CometD servlet,
@@ -132,10 +133,10 @@ class OortSecretResolver {
     String storedValue;
     try {
       storedValue = readStoredValue();
-      if (storedValue != null && !isYoung(storedValue)) {
+      if (storedValue == null || storedValue.isBlank()) {
+        storeNewSecret(storedValue != null);
+      } else if (!isYoung(storedValue)) {
         return decode(storedValue);
-      } else if (storedValue == null) {
-        storeNewSecret();
       }
       Thread.sleep(settleMillis);
       storedValue = readStoredValue();
@@ -144,13 +145,16 @@ class OortSecretResolver {
                 e);
       return null;
     }
-    return storedValue == null ? null : decode(storedValue);
+    return storedValue == null || storedValue.isBlank() ? null : decode(storedValue);
   }
 
-  private void storeNewSecret() {
+  private void storeNewSecret(boolean overBlankValue) {
     try {
-      storeSecret(generateSecret());
-      LOG.info("Stored a new secret shared by the nodes of the cluster");
+      if (storeSecret(generateSecret(), overBlankValue)) {
+        LOG.info("Stored a new secret shared by the nodes of the cluster");
+      } else {
+        LOG.info("A secret shared by the nodes of the cluster is already stored: reading it");
+      }
     } catch (RuntimeException e) {
       LOG.info("Could not store a new secret shared by the nodes of the cluster: reading the stored one back");
       LOG.debug("Store of the secret shared by the nodes of the cluster failed", e);
@@ -197,21 +201,28 @@ class OortSecretResolver {
   private String readStoredValue() {
     RequestLifeCycle.begin(container);
     try {
-      SettingValue<?> value = settingStore.get(Context.GLOBAL, SETTING_SCOPE, SETTING_KEY);
-      String storedValue = value == null || value.getValue() == null ? null : value.getValue().toString();
-      return storedValue == null || storedValue.isBlank() ? null : storedValue;
+      SettingValue<?> value = settingStore.getFromStore(Context.GLOBAL, SETTING_SCOPE, SETTING_KEY);
+      return value == null || value.getValue() == null ? null : value.getValue().toString();
     } finally {
       RequestLifeCycle.end();
     }
   }
 
-  private void storeSecret(String secret) {
+  /**
+   * Stores a secret where no value is stored, so that the first one stored
+   * stays. A blank value holds no secret: the secret replaces it.
+   *
+   * @return true when this call stored the secret
+   */
+  private boolean storeSecret(String secret, boolean overBlankValue) {
     RequestLifeCycle.begin(container);
     try {
-      settingStore.set(Context.GLOBAL,
-                       SETTING_SCOPE,
-                       SETTING_KEY,
-                       SettingValue.create(clock.getAsLong() + String.valueOf(STORED_AT_SEPARATOR) + codec.encode(secret)));
+      SettingValue<?> value = SettingValue.create(clock.getAsLong() + String.valueOf(STORED_AT_SEPARATOR) + codec.encode(secret));
+      if (overBlankValue) {
+        settingStore.set(Context.GLOBAL, SETTING_SCOPE, SETTING_KEY, value);
+        return true;
+      }
+      return settingStore.setIfAbsent(Context.GLOBAL, SETTING_SCOPE, SETTING_KEY, value);
     } finally {
       RequestLifeCycle.end();
     }
