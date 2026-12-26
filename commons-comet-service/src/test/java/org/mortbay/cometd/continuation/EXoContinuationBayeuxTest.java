@@ -20,6 +20,7 @@ package org.mortbay.cometd.continuation;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -32,11 +33,19 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.cometd.bayeux.Channel;
@@ -52,6 +61,7 @@ import org.cometd.oort.Seti;
 import org.cometd.server.BayeuxServerImpl;
 import org.cometd.server.ServerSessionImpl;
 import org.cometd.server.http.JSONHttpTransport;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -62,6 +72,8 @@ import org.exoplatform.services.organization.User;
 import org.exoplatform.services.organization.UserHandler;
 import org.exoplatform.services.organization.UserStatus;
 import org.exoplatform.services.security.ConversationRegistry;
+
+import org.mortbay.cometd.continuation.model.UserToken;
 
 public class EXoContinuationBayeuxTest {
 
@@ -74,6 +86,29 @@ public class EXoContinuationBayeuxTest {
   private UserHandler               userHandler;
 
   private ConversationRegistry      conversationRegistry;
+
+  private final AtomicLong          time        = new AtomicLong(System.currentTimeMillis());
+
+  private Map<String, UserToken>    tokensBefore;
+
+  /**
+   * The tokens are static, shared with the other test classes of the JVM: a test
+   * starts with none, so that no token it did not ask for answers for one of its
+   * ids, and the ones of before it are put back after it.
+   */
+  @Before
+  public void keepTheTokens() throws ReflectiveOperationException {
+    Map<String, UserToken> tokens = userTokens();
+    tokensBefore = new HashMap<>(tokens);
+    tokens.clear();
+  }
+
+  @After
+  public void restoreTheTokens() throws ReflectiveOperationException {
+    Map<String, UserToken> tokens = userTokens();
+    tokens.clear();
+    tokens.putAll(tokensBefore);
+  }
 
   @Before
   public void setUp() {
@@ -630,6 +665,209 @@ public class EXoContinuationBayeuxTest {
     assertFalse(token.equals(bayeux.getUserToken("john")));
   }
 
+  /**
+   * The token of an id the store does not hold, unused for more than 24 hours
+   * and with no session, is released when a token is made for such an id: a
+   * handshake with it is refused and the id gets another token.
+   */
+  @Test
+  public void testTheTokenOfAGuestUnusedForMoreThanADayIsReleased() {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    String token = bayeux.getUserToken("idle-guest");
+
+    time.addAndGet(TimeUnit.HOURS.toMillis(24) + 1);
+    lookForIdleTokens(bayeux);
+
+    assertFalse(policy(bayeux).canHandshake(bayeux, session(), tokenMessage("idle-guest", token)));
+    assertNotEquals(token, bayeux.getUserToken("idle-guest"));
+  }
+
+  /**
+   * A token given again is used: it is still the id's 24 hours later, to the
+   * millisecond.
+   */
+  @Test
+  public void testTheTokenOfAGuestGivenAgainIsKeptForADay() {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    String token = bayeux.getUserToken("busy-guest");
+
+    time.addAndGet(TimeUnit.HOURS.toMillis(23));
+    assertEquals(token, bayeux.getUserToken("busy-guest"));
+    time.addAndGet(TimeUnit.HOURS.toMillis(24));
+    lookForIdleTokens(bayeux);
+
+    assertTrue(isTokenOf(bayeux, "busy-guest", token));
+  }
+
+  /**
+   * A handshake that presents another token than the id's is no use of it.
+   */
+  @Test
+  public void testARefusedHandshakeDoesNotKeepTheToken() {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    String token = bayeux.getUserToken("unsure-guest");
+
+    time.addAndGet(TimeUnit.HOURS.toMillis(23));
+    assertFalse(policy(bayeux).canHandshake(bayeux, session(), tokenMessage("unsure-guest", "another-token")));
+    time.addAndGet(TimeUnit.HOURS.toMillis(2));
+    lookForIdleTokens(bayeux);
+
+    assertFalse(isTokenOf(bayeux, "unsure-guest", token));
+  }
+
+  /**
+   * A handshake uses the token it presents before it reads the user: a release
+   * that runs while it reads leaves the token.
+   */
+  @Test
+  public void testATokenAcceptedAtAHandshakeIsNotReleasedWhileTheUserIsRead() throws Exception {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    String token = bayeux.getUserToken("late-guest");
+    time.addAndGet(TimeUnit.HOURS.toMillis(25));
+    // Another guest's token is made while the handshake reads the user
+    when(userHandler.findUserByName("late-guest", UserStatus.ANY)).thenAnswer(invocation -> {
+      lookForIdleTokens(bayeux);
+      return null;
+    });
+    ServerSession session = session();
+
+    assertTrue(policy(bayeux).canHandshake(bayeux, session, tokenMessage("late-guest", token)));
+
+    assertTrue(isTokenOf(bayeux, "late-guest", token));
+    policy(bayeux).removed(session, null, false);
+  }
+
+  /**
+   * The token of an id with a session is kept whatever the time, then 24 hours
+   * after the last of its sessions ended.
+   */
+  @Test
+  public void testTheTokenOfAGuestWithASessionIsKeptUntilADayAfterItsLastSessionEnded() {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    EXoContinuationBayeux.EXoSecurityPolicy policy = policy(bayeux);
+    String token = bayeux.getUserToken("calling-guest");
+    ServerSession first = session();
+    ServerSession second = session();
+    assertTrue(policy.canHandshake(bayeux, first, tokenMessage("calling-guest", token)));
+    assertTrue(policy.canHandshake(bayeux, second, tokenMessage("calling-guest", token)));
+
+    time.addAndGet(TimeUnit.DAYS.toMillis(3));
+    lookForIdleTokens(bayeux);
+    assertTrue(isTokenOf(bayeux, "calling-guest", token));
+
+    policy.removed(first, null, false);
+    time.addAndGet(TimeUnit.DAYS.toMillis(3));
+    lookForIdleTokens(bayeux);
+    assertTrue(isTokenOf(bayeux, "calling-guest", token));
+
+    policy.removed(second, null, false);
+    time.addAndGet(TimeUnit.HOURS.toMillis(23));
+    lookForIdleTokens(bayeux);
+    assertTrue(isTokenOf(bayeux, "calling-guest", token));
+
+    time.addAndGet(TimeUnit.HOURS.toMillis(2));
+    lookForIdleTokens(bayeux);
+    assertFalse(isTokenOf(bayeux, "calling-guest", token));
+  }
+
+  /**
+   * The token of an ending session is used before the session leaves the map:
+   * a release that runs while it ends leaves the token.
+   */
+  @Test
+  public void testTheTokenOfAnEndingSessionIsNotReleased() {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    String token = bayeux.getUserToken("leaving-guest");
+    ServerSession session = session();
+    assertTrue(policy(bayeux).canHandshake(bayeux, session, tokenMessage("leaving-guest", token)));
+    time.addAndGet(TimeUnit.HOURS.toMillis(25));
+    // Another guest's token is made while the ending session's id is read
+    when(session.getAttribute(EXoContinuationBayeux.HANDSHAKE_ATTRIBUTE)).thenAnswer(invocation -> {
+      lookForIdleTokens(bayeux);
+      return "leaving-guest";
+    });
+
+    policy(bayeux).removed(session, null, false);
+
+    assertTrue(isTokenOf(bayeux, "leaving-guest", token));
+  }
+
+  @Test
+  public void testTheTokenOfAUserOfTheStoreIsNeverReleased() throws Exception {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    storeUser("settled-user", true);
+    String token = bayeux.getUserToken("settled-user");
+
+    time.addAndGet(TimeUnit.DAYS.toMillis(30));
+    lookForIdleTokens(bayeux);
+
+    assertTrue(isTokenOf(bayeux, "settled-user", token));
+  }
+
+  /**
+   * The tokens to release are looked for when a token is made for an id the
+   * store does not hold, once in 10 minutes at most.
+   */
+  @Test
+  public void testIdleTokensAreLookedForOnceInTenMinutes() throws Exception {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    long start = time.get();
+    String token = bayeux.getUserToken("first-guest");
+
+    // Not idle yet: this look releases nothing
+    time.set(start + TimeUnit.HOURS.toMillis(24) - TimeUnit.MINUTES.toMillis(5));
+    lookForIdleTokens(bayeux);
+    // Idle now, 9 minutes after the last look
+    time.addAndGet(TimeUnit.MINUTES.toMillis(9));
+    lookForIdleTokens(bayeux);
+    assertTrue(isTokenOf(bayeux, "first-guest", token));
+
+    // 10 minutes after the last look, a token is made for a user of the store
+    time.addAndGet(TimeUnit.MINUTES.toMillis(1));
+    storeUser("newcomer", true);
+    bayeux.getUserToken("newcomer");
+    assertTrue(isTokenOf(bayeux, "first-guest", token));
+
+    lookForIdleTokens(bayeux);
+    assertFalse(isTokenOf(bayeux, "first-guest", token));
+  }
+
+  /**
+   * The release removes the token it has read: one used since is kept.
+   */
+  @Test
+  public void testATokenUsedAfterItWasReadIsNotReleased() throws Exception {
+    EXoContinuationBayeux bayeux = timedBayeux();
+    String token = bayeux.getUserToken("returning-guest");
+    UserToken read = userTokens().get("returning-guest");
+    time.addAndGet(TimeUnit.HOURS.toMillis(25));
+    assertEquals(token, bayeux.getUserToken("returning-guest"));
+
+    bayeux.releaseIfIdle("returning-guest", read, time.get());
+
+    assertTrue(isTokenOf(bayeux, "returning-guest", token));
+  }
+
+  @Test
+  public void testTwoCallersAtTheSameMomentGetOneToken() throws Exception {
+    EXoContinuationBayeux bayeux = newBayeux();
+    CyclicBarrier together = new CyclicBarrier(2);
+    // Both callers have found no token and read the store before either makes one
+    when(userHandler.findUserByName("shared-guest", UserStatus.ANY)).thenAnswer(invocation -> {
+      together.await(30, TimeUnit.SECONDS);
+      return null;
+    });
+    ExecutorService threads = Executors.newFixedThreadPool(2);
+    try {
+      Future<String> first = threads.submit(() -> bayeux.getUserToken("shared-guest"));
+      Future<String> second = threads.submit(() -> bayeux.getUserToken("shared-guest"));
+
+      assertEquals(first.get(30, TimeUnit.SECONDS), second.get(30, TimeUnit.SECONDS));
+    } finally {
+      threads.shutdownNow();
+    }
+  }
+
   private EXoContinuationBayeux newBayeux() {
     ExoContainerContext.setCurrentContainer(container);
     try {
@@ -670,5 +908,39 @@ public class EXoContinuationBayeuxTest {
                                                                                                   .setAttribute(anyString(), any());
     when(session.getAttribute(anyString())).thenAnswer(invocation -> attributes.get(invocation.<String> getArgument(0)));
     return session;
+  }
+
+  private EXoContinuationBayeux timedBayeux() {
+    EXoContinuationBayeux bayeux = newBayeux();
+    bayeux.setClock(time::get);
+    return bayeux;
+  }
+
+  private EXoContinuationBayeux.EXoSecurityPolicy policy(EXoContinuationBayeux bayeux) {
+    return (EXoContinuationBayeux.EXoSecurityPolicy) bayeux.getSecurityPolicy();
+  }
+
+  /** A token made for an id the store does not hold: the idle tokens are looked for */
+  private void lookForIdleTokens(EXoContinuationBayeux bayeux) {
+    bayeux.getUserToken("trigger-" + UUID.randomUUID());
+  }
+
+  /** Whether the token is still the id's, read by a subscription, which uses nothing */
+  private boolean isTokenOf(EXoContinuationBayeux bayeux, String userId, String token) {
+    return policy(bayeux).canSubscribe(bayeux, session(), null, tokenMessage(userId, token));
+  }
+
+  private ServerMessage tokenMessage(String userId, String token) {
+    ServerMessage message = mock(ServerMessage.class);
+    when(message.get("exoId")).thenReturn(userId);
+    when(message.get("exoToken")).thenReturn(token);
+    return message;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, UserToken> userTokens() throws ReflectiveOperationException {
+    Field field = EXoContinuationBayeux.class.getDeclaredField("userToken");
+    field.setAccessible(true);
+    return (Map<String, UserToken>) field.get(null);
   }
 }
