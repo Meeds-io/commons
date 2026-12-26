@@ -1,0 +1,1 @@
+{"notes_v2":{"mappings":{"_meta":{"indexUpgrade":{"copyTasks":["node:1"]}},"properties":{"name":{"type":"text","fields":{"keyword":{"type":"keyword","ignore_above":256}}},"rank":{"type":"text","fields":{"keyword":{"type":"keyword","ignore_above":256}}}}}}}
