@@ -19,9 +19,12 @@
 package org.exoplatform.commons.notification.lifecycle;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -41,6 +44,7 @@ import org.exoplatform.commons.api.notification.plugin.config.PluginConfig;
 import org.exoplatform.commons.api.notification.service.setting.PluginSettingService;
 import org.exoplatform.commons.api.notification.service.setting.UserSettingService;
 import org.exoplatform.commons.notification.impl.NotificationContextImpl;
+import org.exoplatform.commons.utils.CommonsUtils;
 import org.exoplatform.container.ExoContainerContext;
 
 class DefaultLifecycleTest {
@@ -54,6 +58,7 @@ class DefaultLifecycleTest {
     List<String> dispatchedUsers = new ArrayList<>();
     AbstractChannel channel = mock(AbstractChannel.class);
     when(channel.getId()).thenReturn(CHANNEL_ID);
+    doCallRealMethod().when(channel).dispatch(any(NotificationContext.class), anyList());
     doAnswer(invocation -> dispatchedUsers.add(invocation.getArgument(1)))
                 .when(channel)
                 .dispatch(any(NotificationContext.class),
@@ -66,8 +71,7 @@ class DefaultLifecycleTest {
     when(userSettingService.get("readable")).thenReturn(readable);
     PluginSettingService pluginSettingService = mock(PluginSettingService.class);
     when(pluginSettingService.getPluginConfig(PLUGIN_ID)).thenReturn(new PluginConfig());
-    NotificationContext ctx = NotificationContextImpl.cloneInstance()
-                                                     .setNotificationInfo(NotificationInfo.instance().key(PLUGIN_ID));
+    NotificationContext ctx = newContext().setNotificationInfo(NotificationInfo.instance().key(PLUGIN_ID));
     DefaultLifecycle lifecycle = new DefaultLifecycle();
     lifecycle.setChannel(channel);
 
@@ -78,6 +82,35 @@ class DefaultLifecycleTest {
     }
 
     assertEquals(List.of("readable"), dispatchedUsers);
+  }
+
+  @Test
+  void theDefaultDispatchGivesEachRecipientItsOwnCopyOfTheNotification() {
+    AbstractChannel channel = mock(AbstractChannel.class);
+    doCallRealMethod().when(channel).dispatch(any(NotificationContext.class), anyList());
+    List<NotificationInfo> dispatched = new ArrayList<>();
+    List<String> recipients = new ArrayList<>();
+    doAnswer(invocation -> {
+      NotificationContext context = invocation.getArgument(0);
+      dispatched.add(context.getNotificationInfo());
+      recipients.add(invocation.getArgument(1, String.class) + " " + context.getNotificationInfo().getTo());
+      return null;
+    }).when(channel).dispatch(any(NotificationContext.class), anyString());
+    NotificationInfo notification = NotificationInfo.instance().key(PLUGIN_ID);
+    NotificationContext ctx = newContext().setNotificationInfo(notification);
+
+    channel.dispatch(ctx, List.of("john", "mary"));
+
+    assertEquals(List.of("john john", "mary mary"), recipients);
+    assertNotSame(notification, dispatched.get(0));
+    assertNotSame(dispatched.get(0), dispatched.get(1));
+  }
+
+  /** A context looks its services up when it is built */
+  private NotificationContext newContext() {
+    try (MockedStatic<CommonsUtils> commonsUtils = mockStatic(CommonsUtils.class)) {
+      return NotificationContextImpl.cloneInstance();
+    }
   }
 
 }

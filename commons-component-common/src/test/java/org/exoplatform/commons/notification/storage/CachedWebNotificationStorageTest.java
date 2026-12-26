@@ -217,6 +217,47 @@ public class CachedWebNotificationStorageTest extends BaseNotificationTestCase {
     assertEquals(cachedBeforeTheCommit - 1, exoWebNotificationsCache.getCacheSize());
   }
 
+  public void testTheReadsAfterSaveAllShowThePage() {
+    List<String> receivers = List.of("page-first", "page-second", "page-other");
+    List<NotificationInfo> notifications = new ArrayList<>();
+    for (String userId : receivers) {
+      userIds.add(userId);
+      NotificationInfo notification = makeWebNotificationInfo(userId);
+      cachedStorage.save(notification);
+      notifications.add(notification);
+    }
+    for (String userId : receivers) {
+      assertEquals(1, cachedStorage.get(new WebNotificationFilter(userId, false), 0, 10).size());
+      assertEquals(1, cachedStorage.getNumberOnBadge(userId));
+    }
+    restartTransaction();
+
+    cachedStorage.saveAll(List.of(makeWebNotificationInfo("page-first"), makeWebNotificationInfo("page-second")));
+
+    for (NotificationInfo notification : notifications) {
+      assertNotNull(exoWebNotificationCache.get(WebNotifInfoCacheKey.key(notification.getId())));
+    }
+    assertEquals(2, cachedStorage.get(new WebNotificationFilter("page-first", false), 0, 10).size());
+    assertEquals(2, cachedStorage.get(new WebNotificationFilter("page-second", false), 0, 10).size());
+    assertEquals(2, cachedStorage.getNumberOnBadge("page-first"));
+    assertEquals(2, cachedStorage.getNumberOnBadge("page-second"));
+    assertEquals(1, cachedStorage.getNumberOnBadge("page-other"));
+  }
+
+  public void testSaveAllEvictsTheNotificationItUpdates() {
+    userIds.add("page-update");
+    NotificationInfo notification = makeWebNotificationInfo("page-update");
+    cachedStorage.save(notification);
+    NotificationInfo update = cachedStorage.get(notification.getId());
+    update.setTitle("The updated title");
+    update.setUpdate(true);
+    restartTransaction();
+
+    cachedStorage.saveAll(List.of(update));
+
+    assertEquals("The updated title", cachedStorage.get(notification.getId()).getTitle());
+  }
+
   public void testMarkAllRead() {
     String userId = "demo8";
     userIds.add(userId);

@@ -298,6 +298,7 @@ class CachedWebNotificationStorageEvictionTest {
     Map<String, Consumer<CachedWebNotificationStorage>> changes = new LinkedHashMap<>();
     changes.put("save a new one", s -> s.save(notification("5", "john")));
     changes.put("save an update", s -> s.save(notification("1", "john").setUpdate(true)));
+    changes.put("save a page", s -> s.saveAll(List.of(notification("5", "john"), notification("6", "john"))));
     changes.put("update", s -> s.update(notification("1", "john"), true));
     changes.put("markRead", s -> s.markRead("1"));
     changes.put("markAllRead", s -> s.markAllRead("john"));
