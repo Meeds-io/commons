@@ -19,13 +19,23 @@
 package org.exoplatform.jpa.notifications.web.impl;
 
 import java.util.*;
+import java.util.stream.Collectors;
+
+import jakarta.persistence.EntityManager;
+
+import org.hibernate.SessionFactory;
+import org.hibernate.stat.Statistics;
 
 import org.exoplatform.commons.api.notification.model.*;
+import org.exoplatform.commons.api.notification.service.setting.UserSettingService;
 import org.exoplatform.commons.notification.BaseNotificationTestCase;
 import org.exoplatform.commons.notification.impl.jpa.web.JPAWebNotificationStorage;
 import org.exoplatform.commons.notification.impl.jpa.web.dao.*;
+import org.exoplatform.commons.notification.impl.jpa.web.entity.WebNotifEntity;
+import org.exoplatform.commons.notification.impl.jpa.web.entity.WebUsersEntity;
 import org.exoplatform.commons.notification.plugin.PluginTest;
 import org.exoplatform.commons.persistence.impl.EntityManagerHolder;
+import org.exoplatform.commons.persistence.impl.EntityManagerService;
 import org.exoplatform.services.listener.Event;
 import org.exoplatform.services.listener.Listener;
 import org.exoplatform.services.listener.ListenerService;
@@ -33,6 +43,15 @@ import org.exoplatform.services.security.ConversationState;
 import org.exoplatform.services.security.Identity;
 
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_BADGE_UPDATED_EVENT;
+import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_DELETED_EVENT;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
 
@@ -40,6 +59,11 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
   private static final List<String>  BADGE_NOTIFIED_USERS = new ArrayList<>();
 
   private static boolean            badgeListenerRegistered;
+
+  /** Shared by the single deletion listener registered for this class. */
+  private static final List<String>  DELETED_NOTIFICATION_IDS = new ArrayList<>();
+
+  private static boolean             deletedListenerRegistered;
 
   private JPAWebNotificationStorage webNotificationStorage;
 
@@ -273,7 +297,7 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
   /**
    * This is the overload the lifetime-cleanup job calls. Deleting rows that
    * were still counted changes their owners' badge, so every distinct receiver
-   * of the batch has to be told — once, not once per notification.
+   * of the run has to be told — once, not once per notification.
    */
   public void testRemoveByLifetimeBroadcastsOncePerReceiver() throws Exception {
     String firstUser = "root";
@@ -288,7 +312,7 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
 
     webNotificationStorage.remove(0);
 
-    assertEquals("each receiver must be told exactly once per batch",
+    assertEquals("each receiver must be told exactly once per run",
                  1,
                  notifiedUsers.stream().filter(firstUser::equals).count());
     assertEquals(1, notifiedUsers.stream().filter(secondUser::equals).count());
@@ -373,6 +397,252 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
   }
 
   /**
+   * More old rows than two groups: all go with their notifications and
+   * parameters, the recent one stays, each deleted row is announced once, and
+   * each badge once for the whole run, but for a user whose deleted rows were
+   * not counted in it. A second run finds nothing left and returns false.
+   */
+  public void testRemoveByLifetimeDeletesAllOldRowsInGroups() throws Exception {
+    deleteAllWebNotifications();
+    String countedUser = "root";
+    String resetUser = "demo";
+    userIds.add(countedUser);
+    userIds.add(resetUser);
+    List<NotificationInfo> oldNotifications = new ArrayList<>(saveOldNotifications(countedUser, 1050));
+    oldNotifications.addAll(saveOldNotifications(resetUser, 10));
+    webNotificationStorage.resetNumberOnBadge(resetUser);
+    NotificationInfo recent = makeWebNotificationInfo(countedUser);
+    webNotificationStorage.save(recent);
+    restartTransaction();
+    Set<String> oldNotificationIds = oldNotifications.stream()
+                                                     .map(info -> String.valueOf(notificationId(info)))
+                                                     .collect(Collectors.toSet());
+    List<String> badgeUsers = listenToBadgeUpdates();
+    List<String> deletedIds = listenToDeletions();
+
+    assertTrue(webNotificationStorage.remove(30));
+
+    assertEquals(1, webUsersDAO.count().intValue());
+    assertEquals(1, webNotifDAO.count().intValue());
+    assertEquals(2, webParamsDAO.count().intValue());
+    assertEquals("TheActivityId", webNotificationStorage.get(recent.getId()).getValueOwnerParameter("activityId"));
+    assertEquals(oldNotifications.size(), deletedIds.size());
+    assertEquals(oldNotificationIds, new HashSet<>(deletedIds));
+    assertEquals(Collections.singletonList(countedUser), badgeUsers);
+
+    assertFalse(webNotificationStorage.remove(30));
+  }
+
+  /**
+   * A notification that a more recent row still names is kept with its
+   * parameters: only the old row naming it is deleted.
+   */
+  public void testRemoveByLifetimeKeepsANotificationNamedByARecentRow() throws Exception {
+    deleteAllWebNotifications();
+    String userId = "root";
+    String otherUserId = "demo";
+    userIds.add(userId);
+    userIds.add(otherUserId);
+    NotificationInfo shared = makeWebNotificationInfoUpdatedBeforeNow(userId);
+    webNotificationStorage.save(shared);
+    NotificationInfo alone = makeWebNotificationInfoUpdatedBeforeNow(userId);
+    webNotificationStorage.save(alone);
+    WebNotifEntity sharedNotification = webUsersDAO.find(Long.parseLong(shared.getId())).getNotification();
+    long sharedNotificationId = sharedNotification.getId();
+    long aloneNotificationId = notificationId(alone);
+    WebUsersEntity recentRow = new WebUsersEntity().setReceiver(otherUserId).setUpdateDate(Calendar.getInstance());
+    recentRow.setNotification(sharedNotification);
+    long recentRowId = webUsersDAO.create(recentRow).getId();
+    restartTransaction();
+
+    assertTrue(webNotificationStorage.remove(30));
+
+    assertNull(webUsersDAO.find(Long.parseLong(shared.getId())));
+    assertNotNull(webUsersDAO.find(recentRowId));
+    assertEquals(2, webNotifDAO.find(sharedNotificationId).getParameters().size());
+    assertNull(webUsersDAO.find(Long.parseLong(alone.getId())));
+    assertNull(webNotifDAO.find(aloneNotificationId));
+    assertEquals(2, webParamsDAO.count().intValue());
+  }
+
+  /** A group costs the same statements whatever the number of its rows. */
+  public void testRemoveByLifetimeRunsTheSameStatementsWhateverTheRows() throws Exception {
+    deleteAllWebNotifications();
+    userIds.add("root");
+
+    long statementsForFewRows = countStatementsToRemove(3);
+    long statementsForManyRows = countStatementsToRemove(60);
+
+    assertTrue(statementsForFewRows > 0);
+    assertEquals(statementsForFewRows, statementsForManyRows);
+  }
+
+  /**
+   * What was read before the cleanup, in the same request, is not served again
+   * from the persistence context after it.
+   */
+  public void testRemoveByLifetimeLeavesNoDeletedEntityInThePersistenceContext() throws Exception {
+    deleteAllWebNotifications();
+    String userId = "root";
+    userIds.add(userId);
+    NotificationInfo info = makeWebNotificationInfoUpdatedBeforeNow(userId);
+    webNotificationStorage.save(info);
+    WebUsersEntity row = webUsersDAO.find(Long.parseLong(info.getId()));
+    long notificationId = row.getNotification().getId();
+    long parameterId = row.getNotification().getParameters().iterator().next().getId();
+
+    webNotificationStorage.remove(30);
+
+    assertNull(webNotificationStorage.get(info.getId()));
+    assertNull(webNotifDAO.find(notificationId));
+    assertNull(webParamsDAO.find(parameterId));
+  }
+
+  /**
+   * A group that fails is rolled back and ends the run: the groups before it
+   * stay deleted and announced, the ones after it are left for the next run.
+   */
+  public void testRemoveByLifetimeStopsAtAFailedGroup() throws Exception {
+    deleteAllWebNotifications();
+    userIds.add("root");
+    userIds.add("demo");
+    // A first group, then a second one and one row of a third one
+    saveOldNotifications("root", 500);
+    saveOldNotifications("demo", 501);
+    WebParamsDAO failingParamsDAO = spy(webParamsDAO);
+    doCallRealMethod().doThrow(new IllegalStateException("Expected failure"))
+                      .doCallRealMethod()
+                      .when(failingParamsDAO)
+                      .deleteByNotificationIds(anyList());
+    JPAWebNotificationStorage failingStorage = new JPAWebNotificationStorage(webNotifDAO,
+                                                                             failingParamsDAO,
+                                                                             webUsersDAO,
+                                                                             getService(UserSettingService.class),
+                                                                             getService(ListenerService.class));
+    List<String> badgeUsers = listenToBadgeUpdates();
+    List<String> deletedIds = listenToDeletions();
+
+    assertTrue(failingStorage.remove(30));
+
+    assertEquals(501, webUsersDAO.count().intValue());
+    assertEquals(501, webNotifDAO.count().intValue());
+    assertEquals(1002, webParamsDAO.count().intValue());
+    assertEquals(500, deletedIds.size());
+    assertEquals(Collections.singletonList("root"), badgeUsers);
+  }
+
+  /**
+   * A row moved to the top, its notification updated, after its group was read
+   * stays, with its notification and parameters.
+   */
+  public void testRemoveByLifetimeKeepsARowRefreshedSinceItWasRead() throws Exception {
+    deleteAllWebNotifications();
+    userIds.add("root");
+    List<NotificationInfo> notifications = saveOldNotifications("root", 2);
+    NotificationInfo refreshed = notifications.get(0);
+    long refreshedId = notificationId(refreshed);
+    int paramsPerNotification = webParamsDAO.count().intValue() / 2;
+    WebUsersDAO refreshingUsersDAO = spy(webUsersDAO);
+    doAnswer(invocation -> {
+      Object rows = invocation.callRealMethod();
+      webNotificationStorage.update(refreshed, true);
+      return rows;
+    }).when(refreshingUsersDAO).findWebNotifsToPurge(any(Calendar.class), anyLong(), anyInt());
+
+    assertTrue(storageWith(refreshingUsersDAO).remove(30));
+
+    assertEquals(1, webUsersDAO.count().intValue());
+    assertNotNull(webUsersDAO.find(Long.parseLong(refreshed.getId())));
+    assertEquals(1, webNotifDAO.count().intValue());
+    assertNotNull(webNotifDAO.find(refreshedId));
+    assertTrue(paramsPerNotification > 0);
+    assertEquals(paramsPerNotification, webParamsDAO.count().intValue());
+  }
+
+  /**
+   * A group whose delete removes nothing, as when another server has removed it,
+   * announces nothing, and the cleanup goes on after it instead of reading it
+   * again.
+   */
+  public void testRemoveByLifetimeReadsEachRowOnceWhenNothingIsDeleted() throws Exception {
+    deleteAllWebNotifications();
+    userIds.add("root");
+    saveOldNotifications("root", 501);
+    WebUsersDAO usersDAO = spy(webUsersDAO);
+    doReturn(0).when(usersDAO).deleteByIds(anyList(), any(Calendar.class));
+    List<Integer> groupSizes = new ArrayList<>();
+    doAnswer(invocation -> {
+      if (groupSizes.size() > 2) {
+        throw new IllegalStateException("The same rows are read again and again");
+      }
+      List<?> rows = (List<?>) invocation.callRealMethod();
+      groupSizes.add(rows.size());
+      return rows;
+    }).when(usersDAO).findWebNotifsToPurge(any(Calendar.class), anyLong(), anyInt());
+    List<String> badgeUsers = listenToBadgeUpdates();
+    List<String> deletedIds = listenToDeletions();
+
+    assertFalse(storageWith(usersDAO).remove(30));
+
+    assertEquals(Arrays.asList(500, 1), groupSizes);
+    assertEquals(501, webUsersDAO.count().intValue());
+    assertEquals(501, webNotifDAO.count().intValue());
+    assertTrue(deletedIds.isEmpty());
+    assertTrue(badgeUsers.isEmpty());
+  }
+
+  /**
+   * The cleanup starts its own request lifecycle when its caller has none, with
+   * no transaction around its groups: each group commits on its own, so that a
+   * failed commit stops the run.
+   */
+  public void testRemoveByLifetimeReadsInItsOwnLifecycleWithoutATransaction() throws Exception {
+    deleteAllWebNotifications();
+    userIds.add("root");
+    saveOldNotifications("root", 1);
+    EntityManagerService entityManagerService = getService(EntityManagerService.class);
+    List<String> readStates = new ArrayList<>();
+    WebUsersDAO usersDAO = spy(webUsersDAO);
+    doAnswer(invocation -> {
+      EntityManager entityManager = entityManagerService.getEntityManager();
+      if (entityManager == null) {
+        readStates.add("no entity manager");
+      } else {
+        readStates.add(entityManager.getTransaction().isActive() ? "in a transaction" : "no transaction");
+      }
+      return invocation.callRealMethod();
+    }).when(usersDAO).findWebNotifsToPurge(any(Calendar.class), anyLong(), anyInt());
+    JPAWebNotificationStorage storage = storageWith(usersDAO);
+
+    // Ends every request lifecycle the test has started
+    int lifecycles = 0;
+    while (entityManagerService.getEntityManager() != null && lifecycles < 10) {
+      end();
+      lifecycles++;
+    }
+    boolean removed;
+    try {
+      assertNull(entityManagerService.getEntityManager());
+      removed = storage.remove(30);
+    } finally {
+      for (int i = 0; i < lifecycles; i++) {
+        begin();
+      }
+    }
+
+    assertTrue(removed);
+    assertEquals(Collections.singletonList("no transaction"), readStates);
+  }
+
+  private JPAWebNotificationStorage storageWith(WebUsersDAO usersDAO) {
+    return new JPAWebNotificationStorage(webNotifDAO,
+                                         webParamsDAO,
+                                         usersDAO,
+                                         getService(UserSettingService.class),
+                                         getService(ListenerService.class));
+  }
+
+  /**
    * A notification last updated a minute ago. A removal by lifetime deletes
    * what was updated strictly before its cutoff, now minus the lifetime: with a
    * lifetime of 0, a notification saved in the same millisecond as the cutoff
@@ -404,5 +674,61 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
     }
     BADGE_NOTIFIED_USERS.clear();
     return BADGE_NOTIFIED_USERS;
+  }
+
+  private void deleteAllWebNotifications() {
+    webParamsDAO.deleteAll();
+    webUsersDAO.deleteAll();
+    restartTransaction();
+    webNotifDAO.deleteAll();
+    restartTransaction();
+  }
+
+  private List<NotificationInfo> saveOldNotifications(String userId, int count) {
+    List<NotificationInfo> notifications = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      NotificationInfo info = makeWebNotificationInfoUpdatedBeforeNow(userId);
+      webNotificationStorage.save(info);
+      notifications.add(info);
+      if (i % 100 == 99) {
+        restartTransaction();
+      }
+    }
+    restartTransaction();
+    return notifications;
+  }
+
+  private long notificationId(NotificationInfo info) {
+    return webUsersDAO.find(Long.parseLong(info.getId())).getNotification().getId();
+  }
+
+  private long countStatementsToRemove(int rows) {
+    saveOldNotifications("root", rows);
+    Statistics statistics = getService(EntityManagerService.class).getEntityManagerFactory()
+                                                                  .unwrap(SessionFactory.class)
+                                                                  .getStatistics();
+    statistics.setStatisticsEnabled(true);
+    statistics.clear();
+    webNotificationStorage.remove(30);
+    long statements = statistics.getPrepareStatementCount();
+    statistics.setStatisticsEnabled(false);
+    assertEquals(0, webUsersDAO.count().intValue());
+    return statements;
+  }
+
+  /** Collects the notification ids announced on the deletion event. */
+  private List<String> listenToDeletions() {
+    if (!deletedListenerRegistered) {
+      getService(ListenerService.class).addListener(NOTIFICATION_WEB_DELETED_EVENT,
+                                                    new Listener<String, Object>() {
+                                                      @Override
+                                                      public void onEvent(Event<String, Object> event) throws Exception {
+                                                        DELETED_NOTIFICATION_IDS.add(event.getSource());
+                                                      }
+                                                    });
+      deletedListenerRegistered = true;
+    }
+    DELETED_NOTIFICATION_IDS.clear();
+    return DELETED_NOTIFICATION_IDS;
   }
 }

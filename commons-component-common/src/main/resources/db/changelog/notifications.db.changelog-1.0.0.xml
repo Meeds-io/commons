@@ -330,4 +330,27 @@
       </createIndex>
     </changeSet>
 
+    <!-- MySQL and HSQLDB index a foreign key by themselves, PostgreSQL doesn't -->
+    <changeSet author="notifications" id="1.0.0-exo-98392-01" dbms="postgresql">
+      <preConditions onFail="MARK_RAN">
+        <not>
+          <indexExists tableName="NTF_WEB_NOTIFS_USERS" columnNames="WEB_NOTIF_ID" />
+        </not>
+      </preConditions>
+      <createIndex tableName="NTF_WEB_NOTIFS_USERS" indexName="IDX_NTF_WEB_NOTIFS_USERS_02">
+        <column name="WEB_NOTIF_ID" />
+      </createIndex>
+    </changeSet>
+
+    <changeSet author="notifications" id="1.0.0-exo-98392-02" dbms="postgresql">
+      <preConditions onFail="MARK_RAN">
+        <not>
+          <indexExists tableName="NTF_WEB_NOTIFS_PARAMS" columnNames="WEB_NOTIF_ID" />
+        </not>
+      </preConditions>
+      <createIndex tableName="NTF_WEB_NOTIFS_PARAMS" indexName="IDX_NTF_WEB_NOTIFS_PARAMS_01">
+        <column name="WEB_NOTIF_ID" />
+      </createIndex>
+    </changeSet>
+
 </databaseChangeLog>

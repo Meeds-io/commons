@@ -23,11 +23,14 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
+import jakarta.persistence.NamedQuery;
 import io.meeds.common.persistence.PortableSequence;
 import jakarta.persistence.Table;
 
 @Entity(name = "NotificationsWebParamsEntity")
 @Table(name = "NTF_WEB_NOTIFS_PARAMS")
+@NamedQuery(name = "NotificationsWebParamsEntity.deleteByNotificationIds",
+    query = "DELETE FROM NotificationsWebParamsEntity p WHERE p.webNotification.id IN (:notificationIds) ")
 public class WebParamsEntity {
   @Id
   @Column(name = "WEB_NOTIF_PARAMS_ID")
