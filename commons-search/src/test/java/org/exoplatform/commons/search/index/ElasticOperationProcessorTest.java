@@ -25,11 +25,13 @@ import static org.mockito.Mockito.*;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.*;
 import org.junit.runner.RunWith;
 import org.mockito.*;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.slf4j.LoggerFactory;
 
 import org.exoplatform.commons.persistence.impl.EntityManagerService;
 import org.exoplatform.commons.search.dao.IndexingOperationDAO;
@@ -40,6 +42,11 @@ import org.exoplatform.commons.search.index.impl.ElasticIndexingServiceConnector
 import org.exoplatform.container.PortalContainer;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.container.xml.ValueParam;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @RunWith(MockitoJUnitRunner.class)
 public class ElasticOperationProcessorTest {
@@ -63,6 +70,8 @@ public class ElasticOperationProcessorTest {
 
   private EntityManagerService entityManagerService;
 
+  private ListAppender<ILoggingEvent> logs;
+
   @Before
   public void initMocks() {
     MockitoAnnotations.initMocks(this);
@@ -70,14 +79,14 @@ public class ElasticOperationProcessorTest {
     // Make sure a portal container is started
     PortalContainer.getInstance();
 
+    logs = new ListAppender<>();
+    logs.start();
+    processorLogger().addAppender(logs);
+    processorLogger().setLevel(Level.INFO);
+
     entityManagerService = new EntityManagerService();
     entityManagerService.startRequest(null);
-    InitParams initParams = new InitParams();
-    ValueParam param = new ValueParam();
-    param.setName("es.version");
-    param.setValue("8.6");
-    initParams.addParameter(param);
-    elasticIndexingOperationProcessor = new ElasticIndexingOperationProcessor(indexingOperationDAO, elasticIndexingClient, elasticContentRequestBuilder, auditTrail, entityManagerService, initParams);
+    elasticIndexingOperationProcessor = newProcessor(elasticIndexingClient);
     initElasticServiceConnector();
     initElasticContentRequestBuilder();
     elasticIndexingOperationProcessor.setInitialized(true);
@@ -101,6 +110,8 @@ public class ElasticOperationProcessorTest {
   public void clean() {
     elasticIndexingOperationProcessor.getConnectors().clear();
     entityManagerService.endRequest(null);
+    processorLogger().detachAppender(logs);
+    processorLogger().setLevel(null);
   }
 
   @Test
@@ -212,6 +223,594 @@ public class ElasticOperationProcessorTest {
     verify(elasticIndexingClient, never()).sendDeleteIndexRequest("notes_v2");
     verify(elasticIndexingClient, times(1)).sendCreateIndexAliasRequest("notes_v2", "notes_v1", "notes_alias");
     verify(elasticIndexingClient, times(1)).sendDeleteIndexRequest("notes_v1");
+  }
+
+  @Test
+  public void process_searchServerAnswersAfterStart_initializesOnceThenTreatsQueue() {
+    // Given: a search server that doesn't answer at start, and a connector
+    // registered after that try
+    elasticIndexingOperationProcessor.setInitialized(false);
+    when(elasticIndexingClient.sendGetESVersion()).thenThrow(new ElasticClientException("Connection refused"))
+                                                  .thenReturn("8.6.0");
+    elasticIndexingOperationProcessor.start();
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("post");
+    IndexingOperation delete = new IndexingOperation("1", "post", OperationType.DELETE);
+    delete.setId(1L);
+    when(indexingOperationDAO.findAllFirst(anyInt())).thenReturn(Collections.singletonList(delete));
+
+    // When
+    elasticIndexingOperationProcessor.process();
+    elasticIndexingOperationProcessor.process();
+
+    // Then: initialized once, the queue treated at each processing
+    verify(elasticIndexingClient, times(2)).sendGetESVersion();
+    verify(elasticIndexingClient, times(1)).sendCreateIndexRequest(eq("post"), any(), any());
+    verify(elasticIndexingClient, times(2)).sendCUDRequest(anyString());
+  }
+
+  @Test
+  public void process_searchServerStillNotAnswering_leavesQueueAndTriesAgain() {
+    // Given
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingClient.sendGetESVersion()).thenThrow(new ElasticClientException("Connection refused"));
+    elasticIndexingOperationProcessor.start();
+
+    // When
+    elasticIndexingOperationProcessor.process();
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient, times(3)).sendGetESVersion();
+    verify(elasticIndexingClient, never()).sendCreateIndexRequest(any(), any(), any());
+    verify(indexingOperationDAO, never()).findAllFirst(anyInt());
+  }
+
+  @Test
+  public void process_searchServerFailingForAnotherCause_logsEachCauseThenAgainEveryFiveMinutes() {
+    // Given: a search server that isn't up, then refuses the account
+    long[] now = { 5_000_000_000L };
+    elasticIndexingOperationProcessor.setNanoTime(() -> now[0]);
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingClient.sendGetESVersion()).thenThrow(new ElasticClientException("Connection refused"))
+                                                  .thenThrow(new ElasticClientException("Unauthorized"));
+    elasticIndexingOperationProcessor.start();
+
+    // When
+    elasticIndexingOperationProcessor.process();
+    elasticIndexingOperationProcessor.process();
+
+    // Then: each cause is logged once
+    assertEquals(2, logged("Error while initializing ES connectors").size());
+
+    // When: the second cause lasts five minutes
+    now[0] += TimeUnit.MINUTES.toNanos(5);
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    assertEquals(3, logged("Error while initializing ES connectors").size());
+  }
+
+  @Test
+  public void process_alreadyInitialized_doesNotInitializeAgain() {
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+
+    elasticIndexingOperationProcessor.process();
+
+    verify(elasticIndexingClient, never()).sendGetESVersion();
+    verify(elasticIndexingClient, never()).sendCreateIndexRequest(any(), any(), any());
+    verify(indexingOperationDAO, times(1)).findAllFirst(anyInt());
+  }
+
+  @Test
+  public void process_aliasRequestFailedAtStart_createsAliasAtNextTry() {
+    // Given: an index created by the first try, whose alias request fails
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("post");
+    when(elasticIndexingServiceConnector.getCurrentIndex()).thenReturn("post_v1");
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendCreateIndexRequest(eq("post_v1"), any(), any())).thenReturn(true, false);
+    doThrow(new ElasticClientException("Connection reset")).doNothing()
+                                                          .when(elasticIndexingClient)
+                                                          .sendCreateIndexAliasRequest("post_v1", null, "post");
+    elasticIndexingOperationProcessor.start();
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient, times(2)).sendCreateIndexAliasRequest("post_v1", null, "post");
+  }
+
+  @Test
+  public void process_newIndexCreationFailedAtStart_createsItBeforeReindexing() {
+    // Given
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(mockUpgradingConnector("wiki-page"));
+    List<Runnable> submitted = holdSubmittedReindexes();
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(true);
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v2")).thenReturn(false);
+    ElasticClientException failure = new ElasticClientException("Connection reset");
+    when(elasticIndexingClient.sendCreateIndexRequest(eq("notes_v2"), any(), any())).thenThrow(failure).thenReturn(true);
+    elasticIndexingOperationProcessor.start();
+    assertTrue(submitted.isEmpty());
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient, times(2)).sendCreateIndexRequest(eq("notes_v2"), any(), any());
+    assertEquals(1, submitted.size());
+  }
+
+  @Test
+  public void process_retryAfterPartialUpgrade_reindexesEachConnectorOnceAndSwitchesAlias() {
+    // Given: two connectors of one alias, the second one of the first try
+    // failing after the reindex of the first one is submitted
+    ElasticIndexingServiceConnector pageConnector = mockUpgradingConnector("wiki-page");
+    ElasticIndexingServiceConnector versionConnector = mockUpgradingConnector("note-version");
+    for (ElasticIndexingServiceConnector connector : Arrays.asList(pageConnector, versionConnector)) {
+      when(connector.isNeedIngestPipeline()).thenReturn(true);
+      when(connector.getPipelineName()).thenReturn("notes-pipeline");
+      when(connector.getAttachmentProcessor()).thenReturn("processor");
+      elasticIndexingOperationProcessor.addConnector(connector);
+    }
+    elasticIndexingOperationProcessor.setInitialized(false);
+    List<Runnable> submitted = holdSubmittedReindexes();
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(true);
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v2")).thenReturn(false);
+    doNothing().doThrow(new ElasticClientException("Connection reset"))
+               .doNothing()
+               .when(elasticIndexingClient)
+               .sendCreateAttachmentPipelineRequest(eq("notes_v2"), any(), any());
+    elasticIndexingOperationProcessor.start();
+    assertEquals(1, submitted.size());
+
+    // When: the first connector finishes, then the initialization is tried again
+    submitted.get(0).run();
+    elasticIndexingOperationProcessor.process();
+
+    // Then: only the second connector is submitted, and it switches the alias
+    assertEquals(2, submitted.size());
+    submitted.get(1).run();
+    verify(elasticIndexingClient, times(1)).sendReindexTypeRequest("notes_v2", "notes_v1", null);
+    verify(elasticIndexingClient, times(1)).sendCreateIndexAliasRequest("notes_v2", "notes_v1", "notes_alias");
+    verify(elasticIndexingClient, times(1)).sendDeleteIndexRequest("notes_v1");
+    assertFalse(elasticIndexingOperationProcessor.isIndexUpgrading("notes_alias"));
+  }
+
+  @Test
+  public void process_newIndexFilledByAnotherServer_leavesItAndWaitsForItsAlias() {
+    // Given: a search server that didn't answer at start, then a new index that
+    // another server created and fills
+    elasticIndexingOperationProcessor.setInitialized(false);
+    when(elasticIndexingClient.sendGetESVersion()).thenThrow(new ElasticClientException("Connection refused"))
+                                                  .thenReturn("8.6.0");
+    ElasticIndexingServiceConnector connector = mockUpgradingConnector("wiki-page");
+    elasticIndexingOperationProcessor.addConnector(connector);
+    List<Runnable> submitted = holdSubmittedReindexes();
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(true);
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v2")).thenReturn(true);
+    when(elasticIndexingClient.sendGetIndexAliasesRequest("notes_v2")).thenReturn(Collections.emptySet());
+    elasticIndexingOperationProcessor.start();
+
+    // When
+    elasticIndexingOperationProcessor.process();
+    elasticIndexingOperationProcessor.process();
+
+    // Then: nothing is sent for that index, and the queue waits
+    verify(elasticIndexingClient, never()).sendDeleteIndexRequest(any());
+    verify(elasticIndexingClient, never()).sendCreateIndexRequest(any(), any(), any());
+    assertTrue(submitted.isEmpty());
+    verify(indexingOperationDAO, never()).findAllFirst(anyInt());
+
+    // When: the other server has finished
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(false);
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    assertTrue(submitted.isEmpty());
+    verify(elasticIndexingClient, never()).sendDeleteIndexRequest(any());
+    assertFalse(elasticIndexingOperationProcessor.isIndexUpgrading("notes_alias"));
+    verify(indexingOperationDAO, times(1)).findAllFirst(anyInt());
+  }
+
+  @Test
+  public void process_upgradeDoneByAnotherServerAfterAFailedTry_treatsTheQueue() {
+    // Given: a first try that fails once it has found the index to upgrade
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(mockUpgradingConnector("wiki-page"));
+    List<Runnable> submitted = holdSubmittedReindexes();
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(true);
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v2")).thenReturn(false);
+    ElasticClientException failure = new ElasticClientException("Connection reset");
+    when(elasticIndexingClient.sendGetIndexAliasesRequest("notes_v1")).thenThrow(failure);
+    elasticIndexingOperationProcessor.start();
+    assertTrue(elasticIndexingOperationProcessor.isIndexUpgrading("notes_alias"));
+
+    // When: another server does the whole upgrade before the next try
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(false);
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    assertTrue(submitted.isEmpty());
+    verify(elasticIndexingClient, never()).sendDeleteIndexRequest(any());
+    assertFalse(elasticIndexingOperationProcessor.isIndexUpgrading("notes_alias"));
+    verify(indexingOperationDAO, times(1)).findAllFirst(anyInt());
+  }
+
+  @Test
+  public void process_answerToTheCreationLost_goesOnWithTheIndex() {
+    // Given: an index created although the request of the first try failed
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(mockUpgradingConnector("wiki-page"));
+    List<Runnable> submitted = holdSubmittedReindexes();
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(true);
+    boolean[] newIndexCreated = { false };
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v2")).thenAnswer(invocation -> newIndexCreated[0]);
+    when(elasticIndexingClient.sendCreateIndexRequest(eq("notes_v2"), any(), any())).thenAnswer(invocation -> {
+      if (newIndexCreated[0]) {
+        return false;
+      }
+      newIndexCreated[0] = true;
+      throw new ElasticClientException("Read timed out");
+    });
+    elasticIndexingOperationProcessor.start();
+    assertTrue(submitted.isEmpty());
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient, never()).sendDeleteIndexRequest(any());
+    assertEquals(1, submitted.size());
+  }
+
+  @Test
+  public void start_newIndexWithoutItsAlias_createsItAgain() {
+    // Given: an upgrade that the stop of the server interrupted
+    elasticIndexingOperationProcessor.addConnector(mockUpgradingConnector("wiki-page"));
+    List<Runnable> submitted = holdSubmittedReindexes();
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(true);
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v2")).thenReturn(true);
+
+    // When
+    elasticIndexingOperationProcessor.start();
+
+    // Then
+    InOrder inOrder = inOrder(elasticIndexingClient);
+    inOrder.verify(elasticIndexingClient).sendDeleteIndexRequest("notes_v2");
+    inOrder.verify(elasticIndexingClient).sendCreateIndexRequest(eq("notes_v2"), any(), any());
+    assertEquals(1, submitted.size());
+  }
+
+  @Test
+  public void process_searchServerNotKnowingItsIndexesYet_initializesAtTheNextTry() {
+    // Given: a search server that has just opened its port: it answers, with no
+    // cluster yet, and says of an existing index that there is none
+    List<String> requests = new ArrayList<>();
+    boolean[] formed = { false };
+    ElasticIndexingClient client = new ElasticIndexingClient(new ElasticIndexingAuditTrail()) {
+      @Override
+      protected ElasticResponse sendHttpGetRequest(String url) {
+        String path = url.substring(urlClient.length());
+        if (path.isEmpty()) {
+          String clusterId = formed[0] ? "gWc1k3VgRpyL" : "_na_";
+          return new ElasticResponse("{\"cluster_uuid\":\"" + clusterId + "\",\"version\":{\"number\":\"8.6.0\"}}", 200);
+        }
+        if (path.equals("/_aliases")) {
+          return new ElasticResponse("{\"post_v1\":{\"aliases\":{}}}", 200);
+        }
+        return new ElasticResponse("{}", formed[0] && path.startsWith("/post_v1/") ? 200 : 404);
+      }
+
+      @Override
+      protected ElasticResponse sendHttpPutRequest(String url, String content) {
+        requests.add("PUT " + url.substring(urlClient.length()));
+        return new ElasticResponse("{}", 200);
+      }
+
+      @Override
+      protected ElasticResponse sendHttpPostRequest(String url, String content) {
+        requests.add("POST " + url.substring(urlClient.length()));
+        return new ElasticResponse("{}", 200);
+      }
+    };
+    ElasticIndexingOperationProcessor processor = newProcessor(client);
+    processor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("post");
+    when(elasticIndexingServiceConnector.getCurrentIndex()).thenReturn("post_v1");
+
+    // When
+    processor.start();
+
+    // Then: a failed try, with nothing created and the queue unread
+    assertTrue(requests.toString(), requests.isEmpty());
+    verify(indexingOperationDAO, never()).findAllFirst(anyInt());
+
+    // When: the cluster is formed
+    formed[0] = true;
+    processor.process();
+
+    // Then
+    assertEquals(Arrays.asList("PUT /post_v1", "POST /_aliases"), requests);
+    verify(indexingOperationDAO, times(1)).findAllFirst(anyInt());
+  }
+
+  @Test
+  public void process_oldIndexNotLoaded_waitsForItBeforeAnyChange() {
+    // Given: an old index of which the search server hasn't loaded the shards yet
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(mockUpgradingConnector("wiki-page"));
+    List<Runnable> submitted = holdSubmittedReindexes();
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(true);
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v2")).thenReturn(false);
+    when(elasticIndexingClient.sendIsIndexRedRequest("notes_v1")).thenReturn(true);
+
+    // When
+    elasticIndexingOperationProcessor.start();
+    elasticIndexingOperationProcessor.process();
+
+    // Then: neither the new index, nor the alias of the old one, nor a copy
+    verify(elasticIndexingClient, never()).sendCreateIndexRequest(any(), any(), any());
+    verify(elasticIndexingClient, never()).sendGetIndexAliasesRequest("notes_v1");
+    verify(elasticIndexingClient, never()).sendCreateIndexAliasRequest(any(), any(), any());
+    assertTrue(submitted.isEmpty());
+    verify(indexingOperationDAO, never()).findAllFirst(anyInt());
+
+    // When: it is loaded
+    when(elasticIndexingClient.sendIsIndexRedRequest("notes_v1")).thenReturn(false);
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient).sendCreateIndexRequest(eq("notes_v2"), any(), any());
+    assertEquals(1, submitted.size());
+    assertEquals(1, logged("is loaded, its upgrade goes on").size());
+    assertEquals(0, logged("no longer waits for it").size());
+  }
+
+  @Test
+  public void process_oldIndexStillNotLoadedAfterTenMinutes_upgradesAllTheSame() {
+    // Given: an old index that has lost a shard, and the clock of this server
+    long[] now = { 5_000_000_000L };
+    elasticIndexingOperationProcessor.setNanoTime(() -> now[0]);
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(mockUpgradingConnector("wiki-page"));
+    List<Runnable> submitted = holdSubmittedReindexes();
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v1")).thenReturn(true);
+    when(elasticIndexingClient.sendIsIndexExistsRequest("notes_v2")).thenReturn(false);
+    when(elasticIndexingClient.sendIsIndexRedRequest("notes_v1")).thenReturn(true);
+    when(elasticIndexingClient.sendCreateIndexRequest(eq("notes_v2"), any(), any()))
+                                                                                    .thenThrow(new ElasticClientException("Read timed out"))
+                                                                                    .thenReturn(true);
+    elasticIndexingOperationProcessor.start();
+
+    // When: just short of ten minutes
+    now[0] += TimeUnit.MINUTES.toNanos(10) - 1;
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient, never()).sendCreateIndexRequest(any(), any(), any());
+    assertTrue(submitted.isEmpty());
+
+    // When: ten minutes, with a first try that fails after the wait
+    now[0]++;
+    elasticIndexingOperationProcessor.process();
+    elasticIndexingOperationProcessor.process();
+
+    // Then: the end of the wait is said once
+    verify(elasticIndexingClient, times(2)).sendCreateIndexRequest(eq("notes_v2"), any(), any());
+    assertEquals(1, submitted.size());
+    assertEquals(1, logged("isn't loaded yet").size());
+    assertEquals(1, logged("no longer waits for it").size());
+    assertEquals(0, logged("is loaded, its upgrade goes on").size());
+  }
+
+  @Test
+  public void process_answerToTheCreationOfAnIndexLost_setsItsAliasAtTheNextTry() {
+    // Given: an index created although the request of the first try failed
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("post");
+    when(elasticIndexingServiceConnector.getCurrentIndex()).thenReturn("post_v1");
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendCreateIndexRequest(eq("post_v1"), any(), any()))
+                                                                                   .thenThrow(new ElasticClientException("Read timed out"))
+                                                                                   .thenReturn(false);
+    elasticIndexingOperationProcessor.start();
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient).sendCreateIndexAliasRequest("post_v1", null, "post");
+  }
+
+  @Test
+  public void start_indexThatCarriesItsAlias_leavesTheAliasAsItIs() {
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("post");
+    when(elasticIndexingServiceConnector.getCurrentIndex()).thenReturn("post_v1");
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendGetAliasesRequest()).thenReturn(Collections.singletonMap("post_v1",
+                                                                                            Collections.singleton("post")));
+
+    elasticIndexingOperationProcessor.start();
+
+    verify(elasticIndexingClient).sendCreateIndexRequest(eq("post_v1"), any(), any());
+    verify(elasticIndexingClient, never()).sendCreateIndexAliasRequest(any(), any(), any());
+    assertEquals(0, logged("doesn't get the alias").size());
+  }
+
+  @Test
+  public void process_aliasSetAlthoughItsAnswerWasLost_isNotAskedAgain() {
+    // Given: the search server gives the alias, and the first try gets no answer
+    elasticIndexingOperationProcessor.setInitialized(false);
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("post");
+    when(elasticIndexingServiceConnector.getCurrentIndex()).thenReturn("post_v1");
+    when(elasticIndexingClient.sendGetESVersion()).thenReturn("8.6.0");
+    when(elasticIndexingClient.sendGetAliasesRequest()).thenReturn(Collections.emptyMap(),
+                                                                   Collections.singletonMap("post_v1",
+                                                                                            Collections.singleton("post")));
+    doThrow(new ElasticClientException("Read timed out")).when(elasticIndexingClient)
+                                                         .sendCreateIndexAliasRequest("post_v1", null, "post");
+    elasticIndexingOperationProcessor.start();
+
+    // When
+    elasticIndexingOperationProcessor.process();
+
+    // Then
+    verify(elasticIndexingClient).sendCreateIndexAliasRequest("post_v1", null, "post");
+    verify(indexingOperationDAO).findAllFirst(anyInt());
+  }
+
+  @Test
+  public void start_anIndexHasTheNameOfTheAlias_leavesItWithAnError() {
+    assertAliasNotAskedFor("post",
+                           "{\"post\":{\"aliases\":{}},\"post_v1\":{\"aliases\":{}}}",
+                           "The ES index post_v1 doesn't get the alias post, as the index post has that alias or that name");
+  }
+
+  @Test
+  public void start_anotherIndexHasTheAlias_leavesItWithAnError() {
+    assertAliasNotAskedFor("post",
+                           "{\"post_v0\":{\"aliases\":{\"post\":{}}},\"post_v1\":{\"aliases\":{}}}",
+                           "The ES index post_v1 doesn't get the alias post, as the index post_v0 has that alias or that name");
+  }
+
+  @Test
+  public void start_connectorThatDeclaresNoAlias_asksForNone() {
+    // Such a connector has the name of its index as alias
+    assertAliasNotAskedFor("post_v1", "{\"post_v1\":{\"aliases\":{}}}", null);
+  }
+
+  @Test
+  public void start_twoConnectorsOfOneIndex_setItsAliasOnce() {
+    // Given: a search server whose list of aliases follows what it is asked
+    Map<String, Set<String>> aliases = new HashMap<>();
+    when(elasticIndexingClient.sendGetAliasesRequest()).thenAnswer(invocation -> new HashMap<>(aliases));
+    doAnswer(invocation -> {
+      aliases.put("post_v1", Collections.singleton("post"));
+      return null;
+    }).when(elasticIndexingClient).sendCreateIndexAliasRequest("post_v1", null, "post");
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("post");
+    when(elasticIndexingServiceConnector.getCurrentIndex()).thenReturn("post_v1");
+    ElasticIndexingServiceConnector comments = mock(ElasticIndexingServiceConnector.class);
+    when(comments.getConnectorName()).thenReturn("comment");
+    when(comments.getIndexAlias()).thenReturn("post");
+    when(comments.getCurrentIndex()).thenReturn("post_v1");
+    elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
+    elasticIndexingOperationProcessor.addConnector(comments);
+
+    // When
+    elasticIndexingOperationProcessor.start();
+
+    // Then
+    verify(elasticIndexingClient).sendCreateIndexAliasRequest("post_v1", null, "post");
+    assertEquals(0, logged("doesn't get the alias").size());
+  }
+
+  /**
+   * Starts a server whose only connector writes into <code>post_v1</code>, on a
+   * search server with the given answer of <code>/_aliases</code>: nothing is
+   * changed, the queue is read, and the given error, if any, is logged
+   */
+  private void assertAliasNotAskedFor(String alias, String aliases, String error) {
+    List<String> requests = new ArrayList<>();
+    ElasticIndexingClient client = new ElasticIndexingClient(new ElasticIndexingAuditTrail()) {
+      @Override
+      protected ElasticResponse sendHttpGetRequest(String url) {
+        String path = url.substring(urlClient.length());
+        if (path.isEmpty()) {
+          return new ElasticResponse("{\"cluster_uuid\":\"gWc1k3VgRpyL\",\"version\":{\"number\":\"8.6.0\"}}", 200);
+        }
+        if (path.equals("/_aliases")) {
+          return new ElasticResponse(aliases, 200);
+        }
+        return new ElasticResponse("{}", path.equals("/post_v1") ? 200 : 404);
+      }
+
+      @Override
+      protected ElasticResponse sendHttpPutRequest(String url, String content) {
+        requests.add("PUT " + url.substring(urlClient.length()));
+        return new ElasticResponse("{}", 200);
+      }
+
+      @Override
+      protected ElasticResponse sendHttpPostRequest(String url, String content) {
+        requests.add("POST " + url.substring(urlClient.length()));
+        return new ElasticResponse("{}", 200);
+      }
+    };
+    ElasticIndexingOperationProcessor processor = newProcessor(client);
+    processor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn(alias);
+    when(elasticIndexingServiceConnector.getCurrentIndex()).thenReturn("post_v1");
+    // An initialization asked through the queue
+    IndexingOperation init = new IndexingOperation(null, "post", OperationType.INIT);
+    init.setId(1L);
+    when(indexingOperationDAO.findAllFirst(anyInt())).thenReturn(List.of(init), Collections.emptyList());
+
+    processor.start();
+    processor.process();
+
+    assertTrue(requests.toString(), requests.isEmpty());
+    verify(indexingOperationDAO).findAllFirst(anyInt());
+    List<String> errors = logs.list.stream()
+                                   .filter(event -> event.getLevel().isGreaterOrEqual(Level.ERROR))
+                                   .map(ILoggingEvent::getFormattedMessage)
+                                   .toList();
+    if (error == null) {
+      assertTrue(errors.toString(), errors.isEmpty());
+    } else {
+      assertEquals(errors.toString(), 1, errors.size());
+      assertTrue(errors.get(0), errors.get(0).startsWith(error));
+    }
+  }
+
+  private static Logger processorLogger() {
+    return (Logger) LoggerFactory.getLogger(ElasticIndexingOperationProcessor.class);
+  }
+
+  private List<String> logged(String text) {
+    return logs.list.stream().map(ILoggingEvent::getFormattedMessage).filter(line -> line.contains(text)).toList();
+  }
+
+  private ElasticIndexingOperationProcessor newProcessor(ElasticIndexingClient client) {
+    InitParams initParams = new InitParams();
+    ValueParam param = new ValueParam();
+    param.setName("es.version");
+    param.setValue("8.6");
+    initParams.addParameter(param);
+    return new ElasticIndexingOperationProcessor(indexingOperationDAO,
+                                                 client,
+                                                 elasticContentRequestBuilder,
+                                                 auditTrail,
+                                                 entityManagerService,
+                                                 initParams);
+  }
+
+  /** Keeps the submitted reindex tasks, for the test to run them */
+  private List<Runnable> holdSubmittedReindexes() {
+    List<Runnable> submitted = new ArrayList<>();
+    elasticIndexingOperationProcessor.setExecutors(new SameThreadExecutorService() {
+      @Override
+      public void execute(Runnable command) {
+        submitted.add(command);
+      }
+    });
+    return submitted;
   }
 
   private ElasticIndexingServiceConnector mockUpgradingConnector(String name) {

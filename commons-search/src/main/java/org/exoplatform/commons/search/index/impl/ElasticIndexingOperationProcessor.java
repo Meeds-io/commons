@@ -18,9 +18,11 @@
  */
 package org.exoplatform.commons.search.index.impl;
 
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.LongSupplier;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -59,6 +61,18 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
 
   private static final int                   REINDEXING_BATCH_SIZE_DEFAULT_VALUE = 100;
 
+  /** How long an upgrade waits for its old index to be loaded */
+  private static final Duration              OLD_INDEX_LOAD_WAIT                 = Duration.ofMinutes(10);
+
+  /** How often a state that lasts is logged */
+  private static final Duration              LOG_PERIOD                          = Duration.ofMinutes(5);
+
+  /**
+   * Key of the failures of the initialization: no index alias starts with an
+   * underscore
+   */
+  private static final String                INITIALIZATION                      = "_initialization";
+
   private int                                reindexBatchSize                    = REINDEXING_BATCH_SIZE_DEFAULT_VALUE;
 
   // Service
@@ -91,6 +105,46 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
   private boolean                            interrupted                         = false;
 
   private boolean                            initialized                         = false;
+
+  /**
+   * Per key, what has been logged as a failure since its last success, with the
+   * time of its last line
+   */
+  private Map<String, Map<String, Long>>     loggedFailures                      = new HashMap<>();
+
+  private boolean                            versionMismatchLogged               = false;
+
+  /**
+   * Connectors whose initialization requests succeeded, so that a new try of a
+   * failed initialization neither sends them nor submits their reindex again
+   */
+  private Set<String>                        initializedConnectors               = new HashSet<>();
+
+  /**
+   * New indexes of an upgrade this processor asked to create: a later try goes
+   * on with them, whatever the answer to that request was
+   */
+  private Set<String>                        requestedIndexes                    = new HashSet<>();
+
+  /** New indexes of an upgrade left to another server, each logged once */
+  private Set<String>                        awaitedIndexes                      = new HashSet<>();
+
+  /** Old indexes of an upgrade found not loaded, and since when */
+  private Map<String, Long>                  redIndexes                          = new HashMap<>();
+
+  /** Old indexes whose wait has ended without their being loaded */
+  private Set<String>                        endedWaits                          = new HashSet<>();
+
+  /**
+   * The aliases of each index, read when first needed by a try of the
+   * initialization, and again once this server has added one
+   */
+  private Map<String, Set<String>>           aliasesByIndex;
+
+  /** Aliases that an error says are taken */
+  private Set<String>                        takenAliases                        = new HashSet<>();
+
+  private LongSupplier                       nanoTime                            = System::nanoTime;
 
   public ElasticIndexingOperationProcessor(IndexingOperationDAO indexingOperationDAO,
                                            ElasticIndexingClient elasticIndexingClient,
@@ -147,12 +201,17 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
    * have too big sessions and bad performances. This method is synchronized to
    * make sure the queue is processed by only one thread at a time, since the
    * indexing queue does not support multi-thread processing for the moment.
+   * While the initialization hasn't succeeded, it's tried again first, and the
+   * queue waits as long as it fails.
    */
   @Override
   public synchronized void process() {
     if (!this.initialized) {
-      LOG.debug("Skip ES queue processing until service is properly initialized");
-      return;
+      initialize(false);
+      if (!this.initialized) {
+        LOG.debug("Skip ES queue processing until service is properly initialized");
+        return;
+      }
     }
     this.interrupted = false;
     try {
@@ -484,12 +543,13 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
    */
   private void processInit(Map<OperationType, Map<String, List<IndexingOperation>>> indexingQueueSorted) {
     if (indexingQueueSorted.containsKey(OperationType.INIT)) {
+      aliasesByIndex = null;
       for (String entityIndex : indexingQueueSorted.get(OperationType.INIT).keySet()) {
         IndexingServiceConnector connector = getConnectors().get(entityIndex);
         if (isInterrupted() || connector == null) {
           return;
         }
-        sendInitRequests(connector);
+        sendInitRequests(connector, false);
       }
       indexingQueueSorted.remove(OperationType.INIT);
     }
@@ -637,7 +697,15 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
     }
   }
 
-  private void sendInitRequests(IndexingServiceConnector indexingServiceConnector) {
+  /**
+   * @param indexingServiceConnector the connector to initialize
+   * @param starting true while the server starts: only then is a new index
+   *          without its alias taken for an interrupted upgrade and created again.
+   *          Later, another running server may be filling it
+   * @return false when the upgrade of the index is left to another server, or
+   *         waits for the old index to be loaded
+   */
+  private boolean sendInitRequests(IndexingServiceConnector indexingServiceConnector, boolean starting) {
     ElasticIndexingServiceConnector connector = (ElasticIndexingServiceConnector) indexingServiceConnector;
 
     String indexAlias = connector.getIndexAlias();
@@ -651,10 +719,22 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
       // interrupted and delete it while its reindex is running
       boolean firstConnectorOfAlias;
       synchronized (indexUpgrading) {
-        firstConnectorOfAlias = upgradeInitializedAliases.add(indexAlias);
+        firstConnectorOfAlias = !upgradeInitializedAliases.contains(indexAlias);
       }
       if (firstConnectorOfAlias) {
         boolean newIndexExists = elasticIndexingClient.sendIsIndexExistsRequest(index);
+        if (newIndexExists && !starting && !requestedIndexes.contains(index)) {
+          if (awaitedIndexes.add(index)) {
+            LOG.warn("The ES index {} exists without its alias {}: another server fills it, or its upgrade was interrupted. The indexing queue waits for this alias. If no server is upgrading this index, restart one to do it again",
+                     index,
+                     indexAlias);
+          }
+          return false;
+        }
+
+        if (isAwaitingOldIndex(previousIndex)) {
+          return false;
+        }
 
         // If the upgrade is incomplete (should point the alias on previous index)
         boolean aliasExistsOnPreviousIndex = elasticIndexingClient.sendGetIndexAliasesRequest(previousIndex).contains(indexAlias);
@@ -664,15 +744,21 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
           elasticIndexingClient.sendCreateIndexAliasRequest(previousIndex, aliasExistsOnCurrentIndex ? index : null, indexAlias);
         }
 
-        if (newIndexExists) {
+        if (newIndexExists && starting) {
           // Upgrade was interrupted, so remove it and upgrade again
           LOG.warn("ES index upgrade '{}' was interrupted, the new index {} will be recreated", previousIndex, index);
           elasticIndexingClient.sendDeleteIndexRequest(index);
         }
         // Send request to create index
+        requestedIndexes.add(index);
         elasticIndexingClient.sendCreateIndexRequest(index,
                                                      elasticContentRequestBuilder.getCreateIndexRequestContent(connector),
                                                      connector.getMapping());
+        // Marked once the index is there, so that a new try after a failure
+        // creates it before it submits any reindex
+        synchronized (indexUpgrading) {
+          upgradeInitializedAliases.add(indexAlias);
+        }
       }
       if (connector.isNeedIngestPipeline()) {
         elasticIndexingClient.sendCreateAttachmentPipelineRequest(index, connector.getPipelineName(), connector.getAttachmentProcessor());
@@ -688,12 +774,15 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
       }
 
       // Send request to create index
-      boolean newlyCreated =
-              elasticIndexingClient.sendCreateIndexRequest(index,
-                      elasticContentRequestBuilder.getCreateIndexRequestContent(connector),
-                      connector.getMapping());
-      if (newlyCreated && useAlias) {
-        elasticIndexingClient.sendCreateIndexAliasRequest(index, null, indexAlias);
+      elasticIndexingClient.sendCreateIndexRequest(index,
+                                                   elasticContentRequestBuilder.getCreateIndexRequestContent(connector),
+                                                   connector.getMapping());
+      // Set whenever it's missing, not only by the try that creates the index:
+      // after a lost answer to its creation, or a failed alias request, a new
+      // try finds the index already there. A connector that declares no alias
+      // is served by the name of its index
+      if (useAlias && !index.equals(indexAlias)) {
+        setMissingAlias(index, indexAlias);
       }
 
       if (connector.isNeedIngestPipeline()) {
@@ -704,6 +793,71 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
       // Make sure that the migration is not executed twice on the same connector
       connector.setPreviousIndex(null);
     }
+    return true;
+  }
+
+  /**
+   * Gives the alias to the index when no index carries it nor has its name.
+   * Given to a second index, the search server would refuse every change of the
+   * type; the name of an index, it refuses as an alias. The alias is then left
+   * as it is, and an error names the index in the way
+   */
+  private void setMissingAlias(String index, String indexAlias) {
+    if (aliasesByIndex == null) {
+      aliasesByIndex = elasticIndexingClient.sendGetAliasesRequest();
+    }
+    if (aliasesByIndex.getOrDefault(index, Collections.emptySet()).contains(indexAlias)) {
+      return;
+    }
+    Optional<String> inTheWay = aliasesByIndex.entrySet()
+                                              .stream()
+                                              .filter(entry -> indexAlias.equals(entry.getKey())
+                                                  || entry.getValue().contains(indexAlias))
+                                              .map(Map.Entry::getKey)
+                                              .findFirst();
+    if (inTheWay.isEmpty()) {
+      elasticIndexingClient.sendCreateIndexAliasRequest(index, null, indexAlias);
+      aliasesByIndex = null;
+    } else if (takenAliases.add(indexAlias)) {
+      LOG.error("The ES index {} doesn't get the alias {}, as the index {} has that alias or that name: the type stays served by the latter",
+                index,
+                indexAlias,
+                inTheWay.get());
+    }
+  }
+
+  /**
+   * Whether the upgrade of an index waits for its old index to be loaded, since
+   * a copy from it would be refused. The indexing queue waits with the upgrade.
+   * The wait is ten minutes at most, as an index that has lost a shard stays
+   * red: the upgrade then goes on as with a loaded index, and a copy that the
+   * search server refuses is handled as any failed copy
+   */
+  private boolean isAwaitingOldIndex(String previousIndex) {
+    if (!elasticIndexingClient.sendIsIndexRedRequest(previousIndex)) {
+      endedWaits.remove(previousIndex);
+      if (redIndexes.remove(previousIndex) != null) {
+        LOG.info("The ES index {} is loaded, its upgrade goes on", previousIndex);
+      }
+      return false;
+    }
+    Long redSince = redIndexes.get(previousIndex);
+    if (redSince == null) {
+      redSince = nanoTime.getAsLong();
+      redIndexes.put(previousIndex, redSince);
+      LOG.warn("The ES index {} isn't loaded yet, its health is red. Its upgrade, and the indexing queue with it, waits for it, {} minutes at most",
+               previousIndex,
+               OLD_INDEX_LOAD_WAIT.toMinutes());
+    }
+    if (nanoTime.getAsLong() - redSince < OLD_INDEX_LOAD_WAIT.toNanos()) {
+      return true;
+    }
+    if (endedWaits.add(previousIndex)) {
+      LOG.warn("The ES index {} still isn't loaded after {} minutes, its upgrade no longer waits for it",
+               previousIndex,
+               OLD_INDEX_LOAD_WAIT.toMinutes());
+    }
+    return false;
   }
 
   /**
@@ -741,19 +895,7 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
 
   @Override
   public void start() {
-    try {
-      String version = elasticIndexingClient.sendGetESVersion();
-      if (version == null || !version.startsWith(this.esVersion + ".")) {
-        LOG.error("Expected Version of ES version is " + this.esVersion + " but was " + version
-            + ". If this is a compatible version, you can configure 'exo.es.version.minor' to delete this error message.");
-      }
-      // ES index and type need to be created for all registered connectors
-      initConnectors();
-
-      this.initialized = true;
-    } catch (Exception e) {
-      LOG.error("Error while initializing ES connectors", e);
-    }
+    initialize(true);
   }
 
   @Override
@@ -765,8 +907,78 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
     this.initialized = initialized;
   }
 
-  private void initConnectors() {
+  /**
+   * Replaces the clock that times the waits of an index upgrade and the repeats
+   * of the log. Meant for tests.
+   *
+   * @param nanoTime a monotonic clock, in nanoseconds
+   */
+  public void setNanoTime(LongSupplier nanoTime) {
+    this.nanoTime = nanoTime;
+  }
+
+  /**
+   * Checks the search server and creates in it what the registered connectors
+   * need. A failure isn't final: {@link #process()} tries again, for the
+   * connectors left, those registered in the meantime included. Synchronized as
+   * {@link #process()}, so that two tries of this server never run together.
+   *
+   * @param starting true for the try made while the server starts
+   */
+  private synchronized void initialize(boolean starting) {
+    try {
+      String version = elasticIndexingClient.sendGetESVersion();
+      if (!versionMismatchLogged && (version == null || !version.startsWith(this.esVersion + "."))) {
+        LOG.error("Expected Version of ES version is " + this.esVersion + " but was " + version
+            + ". If this is a compatible version, you can configure 'exo.es.version.minor' to delete this error message.");
+        versionMismatchLogged = true;
+      }
+      // ES index and type need to be created for all registered connectors
+      aliasesByIndex = null;
+      this.initialized = initConnectors(starting);
+      if (this.initialized) {
+        initializedConnectors.clear();
+        requestedIndexes.clear();
+        redIndexes.clear();
+        endedWaits.clear();
+        boolean failed = loggedFailures.remove(INITIALIZATION) != null;
+        if (failed || !awaitedIndexes.isEmpty()) {
+          awaitedIndexes.clear();
+          LOG.info("ES connectors initialized");
+        }
+      }
+    } catch (Exception e) {
+      if (isLogDue(INITIALIZATION, e.toString())) {
+        LOG.error("Error while initializing ES connectors. The indexing queue waits until a new try succeeds", e);
+      } else {
+        LOG.debug("Error while initializing ES connectors, it's tried again", e);
+      }
+    }
+  }
+
+  /**
+   * @param key what fails: an index alias, or {@link #INITIALIZATION}
+   * @param failure what keeps it from going on
+   * @return true when this failure hasn't been logged for this key since its
+   *         last success, or not during the last period
+   */
+  private boolean isLogDue(String key, String failure) {
+    long now = nanoTime.getAsLong();
+    Map<String, Long> logged = loggedFailures.computeIfAbsent(key, k -> new HashMap<>());
+    logged.values().removeIf(time -> now - time >= LOG_PERIOD.toNanos());
+    return logged.putIfAbsent(failure, now) == null;
+  }
+
+  /**
+   * @param starting true for the try made while the server starts
+   * @return true when every connector is initialized, false when the upgrade of
+   *         an index is left to another server or waits for its old index
+   */
+  private boolean initConnectors(boolean starting) {
     for (Map.Entry<String, IndexingServiceConnector> entry: getConnectors().entrySet()) {
+      if (initializedConnectors.contains(entry.getKey())) {
+        continue;
+      }
       ElasticIndexingServiceConnector connector = (ElasticIndexingServiceConnector) entry.getValue();
       String previousIndex = connector.getPreviousIndex();
       String index = connector.getCurrentIndex();
@@ -788,13 +1000,27 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
                 || !elasticIndexingClient.sendGetIndexAliasesRequest(index).contains(indexAlias));
       }
 
-      if (needsUpgrade) {
-        indexUpgrading.computeIfAbsent(indexAlias, k -> new HashSet<>()).add(entry.getKey());
+      synchronized (indexUpgrading) {
+        if (needsUpgrade) {
+          indexUpgrading.computeIfAbsent(indexAlias, k -> new HashSet<>()).add(entry.getKey());
+        } else if (markConnectorUpgraded(indexAlias, entry.getKey())) {
+          // Marked by an earlier try that failed: another server has done this
+          // upgrade in the meantime
+          removeUpgradedAlias(indexAlias);
+        }
       }
     }
+    boolean allInitialized = true;
     for (Map.Entry<String, IndexingServiceConnector> entry : getConnectors().entrySet()) {
-      sendInitRequests(entry.getValue());
+      if (!initializedConnectors.contains(entry.getKey())) {
+        if (sendInitRequests(entry.getValue(), starting)) {
+          initializedConnectors.add(entry.getKey());
+        } else {
+          allInitialized = false;
+        }
+      }
     }
+    return allInitialized;
   }
 
   /**
