@@ -45,6 +45,7 @@ import org.exoplatform.services.security.ConversationState;
 import org.exoplatform.services.security.Identity;
 
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_BADGE_UPDATED_EVENT;
+import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_CREATED_EVENT;
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_DELETED_EVENT;
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_READ_EVENT;
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_SAVED_EVENT;
@@ -467,6 +468,23 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
     assertEquals(info.getId(), gotList.get(0).getId());
   }
 
+  public void testSaveAnnouncesTheRecipientOfANewNotificationOnly() {
+    NotificationInfo notification = makeWebNotificationInfo("page-john");
+    List<String> announcements = listenToSaves();
+
+    webNotificationStorage.save(notification);
+
+    String created = NOTIFICATION_WEB_CREATED_EVENT + " " + notification.getId() + " page-john ";
+    assertEquals(1, announcements.stream().filter(a -> a.startsWith(created)).count());
+
+    announcements.clear();
+    EntityManagerHolder.get().clear();
+    webNotificationStorage.update(notification, false);
+
+    assertTrue(announcements.stream().anyMatch(a -> a.startsWith(NOTIFICATION_WEB_SAVED_EVENT + " ")));
+    assertTrue(announcements.stream().noneMatch(a -> a.startsWith(NOTIFICATION_WEB_CREATED_EVENT + " ")));
+  }
+
   public void testSaveAllWritesAPageInOneTransactionAndAnnouncesItOnceCommitted() {
     List<NotificationInfo> notifications = List.of(makeWebNotificationInfo("page-john"),
                                                    makeWebNotificationInfo("page-mary"),
@@ -484,6 +502,7 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
     List<String> expected = new ArrayList<>();
     for (NotificationInfo notification : notifications) {
       expected.add(NOTIFICATION_WEB_SAVED_EVENT + " " + notification.getId() + " true false");
+      expected.add(NOTIFICATION_WEB_CREATED_EVENT + " " + notification.getId() + " " + notification.getTo() + " false");
       expected.add(NOTIFICATION_WEB_BADGE_UPDATED_EVENT + " " + notification.getTo() + " null false");
     }
     assertEquals(expected, announcements);
@@ -514,6 +533,7 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
 
     assertEquals(notification.getId(), update.getId());
     assertTrue(announcements.contains(NOTIFICATION_WEB_SAVED_EVENT + " " + notification.getId() + " false false"));
+    assertEquals(1, announcements.stream().filter(a -> a.startsWith(NOTIFICATION_WEB_CREATED_EVENT + " ")).count());
     EntityManagerHolder.get().clear();
     assertEquals(1, webNotificationStorage.get(new WebNotificationFilter("page-john"), 0, 10).size());
     assertEquals("new title", webNotificationStorage.get(notification.getId()).getTitle());
@@ -552,6 +572,7 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
       };
       ListenerService listenerService = getService(ListenerService.class);
       listenerService.addListener(NOTIFICATION_WEB_SAVED_EVENT, listener);
+      listenerService.addListener(NOTIFICATION_WEB_CREATED_EVENT, listener);
       listenerService.addListener(NOTIFICATION_WEB_BADGE_UPDATED_EVENT, listener);
       saveListenerRegistered = true;
     }
