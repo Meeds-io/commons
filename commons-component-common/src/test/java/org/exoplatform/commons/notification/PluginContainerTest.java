@@ -18,6 +18,13 @@
  */
 package org.exoplatform.commons.notification;
 
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+
+import java.lang.reflect.Field;
 import java.util.List;
 
 import org.exoplatform.commons.api.notification.NotificationContext;
@@ -28,14 +35,19 @@ import org.exoplatform.commons.api.notification.model.ChannelKey;
 import org.exoplatform.commons.api.notification.model.MessageInfo;
 import org.exoplatform.commons.api.notification.model.NotificationInfo;
 import org.exoplatform.commons.api.notification.model.PluginKey;
+import org.exoplatform.commons.api.notification.plugin.AbstractNotificationChildPlugin;
+import org.exoplatform.commons.api.notification.plugin.AbstractNotificationPlugin;
 import org.exoplatform.commons.api.notification.plugin.BaseNotificationPlugin;
 import org.exoplatform.commons.api.notification.service.setting.PluginContainer;
 import org.exoplatform.commons.api.notification.service.template.TemplateContext;
 import org.exoplatform.commons.notification.channel.MailChannel;
 import org.exoplatform.commons.notification.impl.NotificationContextImpl;
+import org.exoplatform.commons.notification.impl.setting.NotificationPluginContainer;
 import org.exoplatform.commons.notification.plugin.PluginPLF41Test;
 import org.exoplatform.commons.notification.plugin.PluginTest;
 import org.exoplatform.commons.notification.template.TemplateUtils;
+
+import groovy.text.GStringTemplateEngine;
 
 public class PluginContainerTest extends BaseNotificationTestCase {
   
@@ -94,6 +106,25 @@ public class PluginContainerTest extends BaseNotificationTestCase {
     assertTrue(messageInfo.getBody().indexOf("The test child plugin") > 0);
   }
   
+  public void testTheTemplatesOfThePluginsAreNotCompiledWhenTheyAreAdded() throws Exception {
+    AbstractNotificationChildPlugin childPlugin =
+                                                (AbstractNotificationChildPlugin) container.getPlugin(new PluginKey("Child_Plugin"));
+    AbstractNotificationPlugin oldPlugin = (AbstractNotificationPlugin) container.getPlugin(new PluginKey(PluginPLF41Test.ID));
+    GStringTemplateEngine engine = spy(new GStringTemplateEngine());
+    NotificationPluginContainer newContainer = new NotificationPluginContainer(null);
+    Field field = NotificationPluginContainer.class.getDeclaredField("gTemplateEngine");
+    field.setAccessible(true); // NOSONAR
+    field.set(newContainer, engine);
+
+    newContainer.addChildPlugin(childPlugin);
+    newContainer.addPlugin(oldPlugin);
+    verify(engine, never()).createTemplate(anyString());
+
+    assertNotNull(childPlugin.getTemplateEngine().make());
+    assertNotNull(oldPlugin.getTemplateEngine().make());
+    verify(engine, times(2)).createTemplate(anyString());
+  }
+
   public void testPLF41Plugin() {
     // check existing plugin
     PluginKey pluginKey = new PluginKey(PluginPLF41Test.ID);
