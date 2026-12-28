@@ -46,7 +46,8 @@ import io.meeds.common.TransactionCallbacks;
  * caches hold. A list or a notification is cached with the stamp its recipient had before the store was read, and is
  * served while that stamp is still the recipient's. Otherwise it is loaded again, and replaced under its key. Once the
  * removal of the stamp reached a node, this node no longer serves a list or a notification whose load overlapped the
- * change. The counts have no stamp: one that is being loaded during a change may be cached after it.
+ * change. The counts have no stamp: a change also drops the load of a count that is running on its own node, so that
+ * what this load read is not cached. One that is running on another node may be cached there after the change.
  * <p>
  * A stamp belongs to one node: it is created by the first read that finds none, and never sent. A stamp the cache
  * evicts costs its user a reload. The stamps are in the cache of the lists, where the read of a page adds one entry,
@@ -402,6 +403,9 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
   private void clearWebNotificationCountCache(String userId) {
     WebNotifInfoCacheKey key = WebNotifInfoCacheKey.key(userId);
     evict(() -> {
+      // The running loads first: one that ends after the removal of the key would cache what it read before the change
+      futureWebNotificationCountCache.removeFuture(key);
+      futureWebNotificationCountByPluginCache.removeFuture(key);
       webNotificationCountCache.remove(key);
       webNotificationCountByPluginCache.remove(key);
     });

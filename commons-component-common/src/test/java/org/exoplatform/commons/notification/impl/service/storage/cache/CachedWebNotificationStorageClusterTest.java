@@ -84,6 +84,10 @@ class CachedWebNotificationStorageClusterTest {
 
   private static final ListWebNotificationsKey KEY                     = new ListWebNotificationsKey(FILTER, 0, 10);
 
+  private static final Function<CachedWebNotificationStorage, Object> BADGE_NUMBER = storage -> storage.getNumberOnBadge("john");
+
+  private static final Function<CachedWebNotificationStorage, Object> COUNTS_BY_PLUGIN = storage -> storage.countUnreadByPlugin("john");
+
   private final Cluster                        cluster                 = new Cluster();
 
   private final List<Runnable>                 afterCompletion         = new ArrayList<>();
@@ -365,6 +369,64 @@ class CachedWebNotificationStorageClusterTest {
   }
 
   @Test
+  void aBadgeNumberReadBeforeAChangeIsNotServedWhenItsLoadEndsAfterIt() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead badgeRead = new BlockedRead();
+    when(node.jpaStorage.getNumberOnBadge("john")).thenAnswer(badgeRead.thenReturn(2, 0));
+
+    changeWhileLoading(node, badgeRead, BADGE_NUMBER, () -> node.storage.markAllRead("john"));
+
+    assertEquals(0, node.storage.getNumberOnBadge("john"));
+  }
+
+  @Test
+  void theCountsByPluginReadBeforeAChangeAreNotServedWhenTheirLoadEndsAfterIt() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead countsRead = new BlockedRead();
+    when(node.jpaStorage.countUnreadByPlugin("john")).thenAnswer(countsRead.thenReturn(Map.of("LikePlugin", 2), Map.of()));
+
+    changeWhileLoading(node, countsRead, COUNTS_BY_PLUGIN, () -> node.storage.markAllRead("john"));
+
+    assertEquals(Map.of(), node.storage.countUnreadByPlugin("john"));
+  }
+
+  @Test
+  void aBadgeNumberReadBeforeAChangeCommitsIsNotServedWhenItsLoadEndsAfterTheCommit() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead badgeRead = new BlockedRead();
+    when(node.jpaStorage.getNumberOnBadge("john")).thenAnswer(badgeRead.thenReturn(2, 0));
+    node.storage.markAllRead("john");
+
+    changeWhileLoading(node, badgeRead, BADGE_NUMBER, () -> afterCompletion.forEach(Runnable::run));
+
+    assertEquals(0, node.storage.getNumberOnBadge("john"));
+  }
+
+  @Test
+  void theCountsByPluginReadBeforeAChangeCommitsAreNotServedWhenTheirLoadEndsAfterTheCommit() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead countsRead = new BlockedRead();
+    when(node.jpaStorage.countUnreadByPlugin("john")).thenAnswer(countsRead.thenReturn(Map.of("LikePlugin", 2), Map.of()));
+    node.storage.markAllRead("john");
+
+    changeWhileLoading(node, countsRead, COUNTS_BY_PLUGIN, () -> afterCompletion.forEach(Runnable::run));
+
+    assertEquals(Map.of(), node.storage.countUnreadByPlugin("john"));
+  }
+
+  @Test
+  void aReaderThatArrivesDuringACountLoadOlderThanAChangeSeesTheChange() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead badgeRead = new BlockedRead();
+    when(node.jpaStorage.getNumberOnBadge("john")).thenAnswer(badgeRead.thenReturn(2, 0));
+    BlockedRead countsRead = new BlockedRead();
+    when(node.jpaStorage.countUnreadByPlugin("john")).thenAnswer(countsRead.thenReturn(Map.of("LikePlugin", 2), Map.of()));
+
+    assertEquals(0, readByJoiningALoadOlderThanAChange(node, badgeRead, BADGE_NUMBER));
+    assertEquals(Map.of(), readByJoiningALoadOlderThanAChange(node, countsRead, COUNTS_BY_PLUGIN));
+  }
+
+  @Test
   void aStampTheCacheEvictsCostsAReloadAndNeverServesAnOlderValue() throws Exception {
     Node node = new Node(cluster);
     node.storage.get(FILTER, 0, 10);
@@ -452,7 +514,17 @@ class CachedWebNotificationStorageClusterTest {
    * Makes a change once the load of the list read the database, and before this load ends
    */
   private static void changeWhileLoading(Node node, BlockedRead read, Change change) throws Exception {
-    CompletableFuture<List<NotificationInfo>> load = CompletableFuture.supplyAsync(() -> node.storage.get(FILTER, 0, 10));
+    changeWhileLoading(node, read, storage -> storage.get(FILTER, 0, 10), change);
+  }
+
+  /**
+   * Makes a change once the load a reader started read the database, and before this load ends
+   */
+  private static void changeWhileLoading(Node node,
+                                         BlockedRead read,
+                                         Function<CachedWebNotificationStorage, ?> reader,
+                                         Change change) throws Exception {
+    CompletableFuture<Object> load = CompletableFuture.supplyAsync(() -> reader.apply(node.storage));
     assertTrue(read.done.await(10, TimeUnit.SECONDS));
     change.make();
     read.release.countDown();
