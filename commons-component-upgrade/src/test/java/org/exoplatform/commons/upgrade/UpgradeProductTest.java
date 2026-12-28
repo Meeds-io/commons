@@ -23,9 +23,12 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.commons.lang3.StringUtils;
+import org.slf4j.LoggerFactory;
 import org.exoplatform.commons.api.settings.SettingService;
 import org.exoplatform.commons.api.settings.SettingValue;
 import org.exoplatform.commons.api.settings.data.Scope;
@@ -39,6 +42,11 @@ import org.exoplatform.component.test.ContainerScope;
 import org.exoplatform.container.configuration.ConfigurationManager;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.container.xml.ValueParam;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 
 @ConfiguredBy({
   @ConfigurationUnit(scope = ContainerScope.PORTAL, path = "conf/exo.commons.component.upgrade-local-configuration.xml"),
@@ -597,6 +605,52 @@ public class UpgradeProductTest extends BaseCommonsTestCase {
     assertEquals("1.0-M5;1", storedRecord(nextUpgrade.getName()));
   }
 
+  public void testAsynchronousUpgradeThatFailsBeforeItRunsIsLogged() throws Exception {
+    productInformations.setFirstRun(false);
+    updateNewProductionInformations(NEW_PRODUCT_INFORMATIONS_FILE);
+    resetPreviousProductInformation(OLD_PRODUCT_INFORMATIONS_FILE);
+
+    InitParams params = socialPluginParams();
+    ValueParam param = new ValueParam();
+    param.setName(UpgradeProductPlugin.UPGRADE_PLUGIN_ASYNC);
+    param.setValue("true");
+    params.addParameter(param);
+    UpgradeProductPlugin failsBeforeUpgrading = new UpgradeProductPlugin(params) {
+      @Override
+      public void beforeUpgrade() {
+        throw new NoClassDefFoundError("org/exoplatform/MissingClass");
+      }
+
+      @Override
+      public void processUpgrade(String oldVersion, String newVersion) {
+        // Not reached
+      }
+    };
+    failsBeforeUpgrading.setName("UpgradePluginAsynchronousMissingAClassBefore");
+    upgradeService.addUpgradePlugin(failsBeforeUpgrading);
+
+    CountDownLatch logged = new CountDownLatch(1);
+    AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+      @Override
+      protected void append(ILoggingEvent event) {
+        if (event.getLevel() == Level.ERROR && event.getFormattedMessage().contains(failsBeforeUpgrading.getName())) {
+          logged.countDown();
+        }
+      }
+    };
+    appender.start();
+    Logger logger = (Logger) LoggerFactory.getLogger(UpgradeProductService.class);
+    logger.addAppender(appender);
+    try {
+      upgradeService.start();
+
+      // The upgrade runs on a thread of the service
+      assertTrue(logged.await(10, TimeUnit.SECONDS));
+    } finally {
+      logger.detachAppender(appender);
+    }
+  }
+
   public void testFormerVersionIsRecordedBeforeTheUpgradeOfAVersionChange() throws Exception {
     productInformations.setFirstRun(false);
     updateNewProductionInformations(NEW_PRODUCT_INFORMATIONS_FILE);
@@ -859,10 +913,10 @@ public class UpgradeProductTest extends BaseCommonsTestCase {
   }
 
   private String storedRecord(String pluginName) {
-    SettingValue<?> record = settingService.get(UpgradeProductService.UPGRADE_PRODUCT_CONTEXT,
-                                                Scope.APPLICATION.id(pluginName),
-                                                "UPGRADE_PLUGIN_VERSION");
-    return record == null ? null : record.getValue().toString();
+    SettingValue<?> storedValue = settingService.get(UpgradeProductService.UPGRADE_PRODUCT_CONTEXT,
+                                                     Scope.APPLICATION.id(pluginName),
+                                                     "UPGRADE_PLUGIN_VERSION");
+    return storedValue == null ? null : storedValue.getValue().toString();
   }
 
   private void resetPreviousProductInformation(String filePath) throws Exception {

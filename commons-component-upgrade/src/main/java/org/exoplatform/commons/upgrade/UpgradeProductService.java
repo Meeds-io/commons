@@ -241,8 +241,7 @@ public class UpgradeProductService implements StartableClusterAware {
                    currentVersion);
         }
       } catch (Exception | LinkageError e) {
-        LOG.error("Error while upgrading plugin with name '" + upgradeProductPlugin.getName()
-            + "'. The upgrade plugin will attempt again next startup.", e);
+        logUpgradeFailure(upgradeProductPlugin, e);
       }
     }
     try {
@@ -281,11 +280,15 @@ public class UpgradeProductService implements StartableClusterAware {
       storeUpgradePluginVersion(upgradeProductPlugin, upgradePluginExecutionContext);
       LOG.info("Upgrade of plugin {} completed.", upgradeProductPlugin.getName());
     } catch (Exception | LinkageError e) {
-      LOG.error("Error while upgrading plugin with name '" + upgradeProductPlugin.getName()
-              + "'. The upgrade plugin will attempt again next startup.", e);
+      logUpgradeFailure(upgradeProductPlugin, e);
     } finally {
       upgradeProductPlugin.afterUpgrade();
     }
+  }
+
+  private void logUpgradeFailure(UpgradeProductPlugin upgradeProductPlugin, Throwable e) {
+    LOG.error("Error while upgrading plugin with name '" + upgradeProductPlugin.getName()
+        + "'. The upgrade plugin will attempt again next startup.", e);
   }
 
   private String getCurrentVersion(UpgradeProductPlugin upgradeProductPlugin) {
@@ -368,6 +371,10 @@ public class UpgradeProductService implements StartableClusterAware {
                          currentVersion,
                          previousVersion,
                          previousUpgradePluginExecutionContextFinal);
+      } catch (Exception | LinkageError e) {
+        // beforeUpgrade and afterUpgrade fail out of the upgrade's own catch,
+        // and nothing else would log it on this thread
+        logUpgradeFailure(upgradeProductPlugin, e);
       } finally {
         RequestLifeCycle.end();
       }
