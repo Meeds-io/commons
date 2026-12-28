@@ -20,11 +20,13 @@ package org.exoplatform.jpa.notifications.web.impl;
 
 import java.util.*;
 import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 
 import jakarta.persistence.EntityManager;
 
 import org.hibernate.SessionFactory;
 import org.hibernate.stat.Statistics;
+import org.mockito.Mockito;
 
 import org.exoplatform.commons.api.notification.model.*;
 import org.exoplatform.commons.api.notification.service.setting.UserSettingService;
@@ -44,6 +46,7 @@ import org.exoplatform.services.security.Identity;
 
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_BADGE_UPDATED_EVENT;
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_DELETED_EVENT;
+import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_READ_EVENT;
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_SAVED_EVENT;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -71,6 +74,8 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
   private static final List<String>  SAVE_ANNOUNCEMENTS = new ArrayList<>();
 
   private static boolean             saveListenerRegistered;
+
+  private static boolean            readListenerRegistered;
 
   private JPAWebNotificationStorage webNotificationStorage;
 
@@ -234,6 +239,185 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
     assertEquals(0, webNotificationStorage.getNumberOnBadge(userId));
   }
 
+  public void testResetNumberOnBadgeUsesOneStatementWhateverTheNumberOfNotifications() {
+    saveNotifications("badge-mary", 3);
+    saveNotifications("badge-john", 1);
+    assertEquals(1, statementsOf(() -> webNotificationStorage.resetNumberOnBadge("badge-john")));
+    assertEquals(0, webNotificationStorage.getNumberOnBadge("badge-john"));
+
+    saveNotifications("badge-john", 50);
+    assertEquals(50, webNotificationStorage.getNumberOnBadge("badge-john"));
+    assertEquals(1, statementsOf(() -> webNotificationStorage.resetNumberOnBadge("badge-john")));
+
+    assertEquals(0, webNotificationStorage.getNumberOnBadge("badge-john"));
+    assertEquals(3, webNotificationStorage.getNumberOnBadge("badge-mary"));
+  }
+
+  public void testResetNumberOnBadgeAnnouncesOnlyAChange() {
+    saveNotifications("badge-john", 2);
+    List<String> announcements = listenToSaves();
+
+    webNotificationStorage.resetNumberOnBadge("badge-john");
+    // raised once, and outside a transaction
+    assertEquals(List.of(NOTIFICATION_WEB_BADGE_UPDATED_EVENT + " badge-john null false"), announcements);
+
+    announcements.clear();
+    assertEquals(0, webUsersDAO.resetNumberOnBadge("badge-john"));
+    webNotificationStorage.resetNumberOnBadge("badge-john");
+    webNotificationStorage.resetNumberOnBadge("badge-nobody");
+    assertTrue(announcements.isEmpty());
+  }
+
+  public void testResetNumberOnBadgeByPluginsKeepsTheOtherNotificationsCounted() {
+    saveNotifications("badge-john", 3);
+    saveNotifications("badge-mary", 2);
+    webNotificationStorage.save(makeWebNotificationInfo("badge-john").key(new PluginKey("otherPlugin")));
+    List<String> notifiedUsers = listenToBadgeUpdates();
+
+    webNotificationStorage.resetNumberOnBadge(List.of("unknownPlugin"), "badge-john");
+    assertTrue(notifiedUsers.isEmpty());
+    assertEquals(4, webNotificationStorage.getNumberOnBadge("badge-john"));
+
+    assertEquals(1,
+                 statementsOf(() -> webNotificationStorage.resetNumberOnBadge(List.of(PluginTest.ID), "badge-john")));
+
+    assertEquals(1, webNotificationStorage.getNumberOnBadge("badge-john"));
+    assertEquals(2, webNotificationStorage.getNumberOnBadge("badge-mary"));
+    assertEquals(List.of("badge-john"), notifiedUsers);
+  }
+
+  public void testMarkReadByPluginsUsesOneUpdateWhateverTheNumberOfNotifications() {
+    saveNotifications("read-john", 3);
+    saveNotifications("read-mary", 50);
+
+    // one read of the ids and one update
+    assertEquals(2, statementsOf(() -> webNotificationStorage.markAllRead(List.of(PluginTest.ID), "read-john")));
+    assertEquals(2, statementsOf(() -> webNotificationStorage.markAllRead(List.of(PluginTest.ID), "read-mary")));
+
+    assertTrue(webNotificationStorage.countUnreadByPlugin("read-john").isEmpty());
+    assertTrue(webNotificationStorage.countUnreadByPlugin("read-mary").isEmpty());
+    assertEquals(0, webNotificationStorage.getNumberOnBadge("read-mary"));
+  }
+
+  public void testMarkReadByPluginsChangesAndAnnouncesTheUnreadNotificationsOfThosePluginsOnly() {
+    // read, and still counted in the badge number
+    saveNotifications("read-john", 1);
+    webUsersDAO.markAllRead("read-john");
+    List<String> readIds = idsOf("read-john");
+    saveNotifications("read-john", 2);
+    saveNotifications("read-mary", 1);
+    List<String> unreadIds = idsOf("read-john").stream().filter(id -> !readIds.contains(id)).toList();
+    webNotificationStorage.save(makeWebNotificationInfo("read-john").key(new PluginKey("otherPlugin")));
+    List<String> announcements = listenToReads();
+
+    webNotificationStorage.markAllRead(List.of(PluginTest.ID), "read-john");
+
+    assertEquals(3, announcements.size());
+    assertEquals(unreadIds.stream()
+                          .map(id -> NOTIFICATION_WEB_READ_EVENT + " " + id + " false")
+                          .collect(Collectors.toSet()),
+                 new HashSet<>(announcements.subList(0, 2)));
+    assertEquals(NOTIFICATION_WEB_BADGE_UPDATED_EVENT + " read-john null false", announcements.get(2));
+    assertEquals(Map.of("otherPlugin", 1), webNotificationStorage.countUnreadByPlugin("read-john"));
+    assertEquals(2, webNotificationStorage.getNumberOnBadge("read-john"));
+    assertEquals(Map.of(PluginTest.ID, 1), webNotificationStorage.countUnreadByPlugin("read-mary"));
+    assertEquals(1, webNotificationStorage.getNumberOnBadge("read-mary"));
+
+    announcements.clear();
+    webNotificationStorage.markAllRead(List.of(PluginTest.ID), "read-john");
+    assertTrue(announcements.isEmpty());
+  }
+
+  public void testANotificationArrivingWhileTheyAreMarkedAsReadStaysUnread() {
+    saveNotifications("late-john", 2);
+    WebUsersDAO dao = Mockito.spy(webUsersDAO);
+    Mockito.doAnswer(invocation -> {
+      Object ids = invocation.callRealMethod();
+      // arrives after the ids are read, before the update
+      webNotificationStorage.save(makeWebNotificationInfo("late-john"));
+      return ids;
+    }).when(dao).findUnreadIdsByUserAndPlugins(Mockito.anyList(), Mockito.anyString());
+
+    storageOn(dao).markAllRead(List.of(PluginTest.ID), "late-john");
+
+    assertEquals(Map.of(PluginTest.ID, 1), webNotificationStorage.countUnreadByPlugin("late-john"));
+    assertEquals(1, webNotificationStorage.getNumberOnBadge("late-john"));
+  }
+
+  public void testMarkAsReadByIdsWritesOneStatementPerSliceOfAThousand() {
+    saveNotifications("slice-john", 3);
+    List<String> saved = idsOf("slice-john");
+    // one row in each of three slices, among ids of no row
+    List<Long> ids = new ArrayList<>(LongStream.rangeClosed(1, 2001).mapToObj(i -> -i).toList());
+    ids.set(0, Long.parseLong(saved.get(0)));
+    ids.set(1000, Long.parseLong(saved.get(1)));
+    ids.set(2000, Long.parseLong(saved.get(2)));
+
+    assertEquals(3, statementsOf(() -> webUsersDAO.markAsReadByIds(ids)));
+
+    assertTrue(webNotificationStorage.countUnreadByPlugin("slice-john").isEmpty());
+    assertEquals(0, webNotificationStorage.getNumberOnBadge("slice-john"));
+  }
+
+  public void testAFailingSliceLeavesEveryNotificationUnread() {
+    saveNotifications("fail-john", 2);
+    // fails when the second slice is taken, once the first one is written
+    List<Long> ids = new ArrayList<>() {
+      @Override
+      public List<Long> subList(int fromIndex, int toIndex) {
+        if (fromIndex > 0) {
+          throw new IllegalStateException("The second slice fails");
+        }
+        return super.subList(fromIndex, toIndex);
+      }
+    };
+    idsOf("fail-john").forEach(id -> ids.add(Long.parseLong(id)));
+    // ids of no row, so that there is a second slice
+    LongStream.rangeClosed(1, 1000).forEach(i -> ids.add(-i));
+    WebUsersDAO dao = Mockito.spy(webUsersDAO);
+    Mockito.doReturn(ids).when(dao).findUnreadIdsByUserAndPlugins(Mockito.anyList(), Mockito.anyString());
+    JPAWebNotificationStorage storage = storageOn(dao);
+    List<String> announcements = listenToReads();
+
+    assertThrows(IllegalStateException.class, () -> storage.markAllRead(List.of(PluginTest.ID), "fail-john"));
+
+    assertTrue(announcements.isEmpty());
+    assertEquals(Map.of(PluginTest.ID, 2), webNotificationStorage.countUnreadByPlugin("fail-john"));
+    assertEquals(2, webNotificationStorage.getNumberOnBadge("fail-john"));
+  }
+
+  public void testBulkUpdatesLeaveANullFlagAlone() {
+    saveNotifications("null-john", 3);
+    List<String> ids = idsOf("null-john");
+    long notCounted = Long.parseLong(ids.get(0));
+    long notRead = Long.parseLong(ids.get(1));
+    try {
+      updateNatively("UPDATE NTF_WEB_NOTIFS_USERS SET RESET_NUMBER_BADGE = NULL WHERE WEB_NOTIFS_USERS_ID = ?1", notCounted);
+      updateNatively("UPDATE NTF_WEB_NOTIFS_USERS SET IS_READ = NULL WHERE WEB_NOTIFS_USERS_ID = ?1", notRead);
+
+      webNotificationStorage.resetNumberOnBadge(List.of(PluginTest.ID), "null-john");
+      assertEquals(1,
+                   countNatively("SELECT COUNT(*) FROM NTF_WEB_NOTIFS_USERS WHERE WEB_NOTIFS_USERS_ID = ?1 AND RESET_NUMBER_BADGE IS NULL",
+                                 notCounted));
+      webNotificationStorage.resetNumberOnBadge("null-john");
+      assertEquals(1,
+                   countNatively("SELECT COUNT(*) FROM NTF_WEB_NOTIFS_USERS WHERE WEB_NOTIFS_USERS_ID = ?1 AND RESET_NUMBER_BADGE IS NULL",
+                                 notCounted));
+
+      List<String> announcements = listenToReads();
+      webNotificationStorage.markAllRead(List.of(PluginTest.ID), "null-john");
+      assertEquals(3, announcements.size());
+      assertFalse(announcements.contains(NOTIFICATION_WEB_READ_EVENT + " " + notRead + " false"));
+      assertEquals(1,
+                   countNatively("SELECT COUNT(*) FROM NTF_WEB_NOTIFS_USERS WHERE WEB_NOTIFS_USERS_ID = ?1 AND IS_READ IS NULL",
+                                 notRead));
+    } finally {
+      // a null flag can't be loaded into the entity, which the clean up does
+      updateNatively("UPDATE NTF_WEB_NOTIFS_USERS SET IS_READ = FALSE, RESET_NUMBER_BADGE = FALSE WHERE RECEIVER = ?1",
+                     "null-john");
+    }
+  }
+
   public void testSpecialUserNameToGetMessage() throws Exception {
     // Test with methods: getUnreadNotification, getNewMessage and remove
     String userId = "don't_blink_polarity";
@@ -373,6 +557,69 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
     }
     SAVE_ANNOUNCEMENTS.clear();
     return SAVE_ANNOUNCEMENTS;
+  }
+
+  private void saveNotifications(String userId, int number) {
+    for (int i = 0; i < number; i++) {
+      webNotificationStorage.save(makeWebNotificationInfo(userId));
+    }
+  }
+
+  /** The number of SQL statements prepared while the action runs */
+  private long statementsOf(Runnable action) {
+    Statistics statistics = hibernateStatistics();
+    statistics.clear();
+    try {
+      action.run();
+      return statistics.getPrepareStatementCount();
+    } finally {
+      statistics.setStatisticsEnabled(false);
+    }
+  }
+
+  private JPAWebNotificationStorage storageOn(WebUsersDAO dao) {
+    return new JPAWebNotificationStorage(webNotifDAO,
+                                         webParamsDAO,
+                                         dao,
+                                         getService(UserSettingService.class),
+                                         getService(ListenerService.class));
+  }
+
+  private List<String> idsOf(String userId) {
+    return webNotificationStorage.get(new WebNotificationFilter(userId), 0, 100)
+                                 .stream()
+                                 .map(NotificationInfo::getId)
+                                 .toList();
+  }
+
+  /** Adds the read events to the events {@link #listenToSaves()} collects */
+  private List<String> listenToReads() {
+    if (!readListenerRegistered) {
+      getService(ListenerService.class).addListener(NOTIFICATION_WEB_READ_EVENT, new Listener<String, Object>() {
+        @Override
+        public void onEvent(Event<String, Object> event) throws Exception {
+          SAVE_ANNOUNCEMENTS.add(event.getEventName() + " " + event.getSource() + " "
+              + EntityManagerHolder.get().getTransaction().isActive());
+        }
+      });
+      readListenerRegistered = true;
+    }
+    return listenToSaves();
+  }
+
+  private void updateNatively(String sql, Object parameter) {
+    EntityManager entityManager = EntityManagerHolder.get();
+    entityManager.getTransaction().begin();
+    entityManager.createNativeQuery(sql).setParameter(1, parameter).executeUpdate();
+    entityManager.getTransaction().commit();
+    entityManager.clear();
+  }
+
+  private int countNatively(String sql, Object parameter) {
+    return ((Number) EntityManagerHolder.get()
+                                        .createNativeQuery(sql)
+                                        .setParameter(1, parameter)
+                                        .getSingleResult()).intValue();
   }
 
   private Statistics hibernateStatistics() {
