@@ -142,10 +142,13 @@ public class ElasticIndexingClient extends ElasticClient {
    * @param index
    * @param pipelineName
    * @param processorMappings
+   * @throws ElasticClientException when the search server doesn't answer, or
+   *           refuses a request for the time being
    */
   public void sendCreateAttachmentPipelineRequest(String index, String pipelineName, String processorMappings) {
     String url = urlClient + "/_ingest/pipeline/" + pipelineName;
     ElasticResponse responseExists = sendHttpGetRequest(url);
+    failIfRefusedForNow(responseExists, pipelineName);
     if (responseExists.getStatusCode() == HttpStatus.SC_OK || responseExists.getStatusCode() == HttpStatus.SC_NOT_FOUND
         || responseExists.getStatusCode() == HttpStatus.SC_BAD_REQUEST) {
       if (EMPTY_JSON.equals(responseExists.getMessage())) {
@@ -159,11 +162,25 @@ public class ElasticIndexingClient extends ElasticClient {
                          response.getStatusCode(),
                          response.getMessage(),
                          (System.currentTimeMillis() - startTime));
+        failIfRefusedForNow(response, pipelineName);
       } else {
         LOG.info("Pipeline already exists for index {}. Pipeline creation requests will not be sent.", index);
       }
     } else {
       LOG.error("Error while creating pipeline: Unsupported HttpStatusCode {}. url={}", responseExists.getStatusCode(), url);
+    }
+  }
+
+  /**
+   * Fails on a refusal that may not last (429 or 5xx), so that a new try sends
+   * the request again. Any other refusal is only logged: it lasts, and would
+   * hold the indexing of every type
+   */
+  private void failIfRefusedForNow(ElasticResponse response, String pipelineName) {
+    int status = response.getStatusCode();
+    if (status == HttpStatus.SC_TOO_MANY_REQUESTS || status >= HttpStatus.SC_INTERNAL_SERVER_ERROR) {
+      throw new ElasticClientException("Can't create pipeline " + pipelineName + ", response code = " + status
+          + ", message = " + ElasticIndexingAuditTrail.hideAnswerValues(response.getMessage()));
     }
   }
 

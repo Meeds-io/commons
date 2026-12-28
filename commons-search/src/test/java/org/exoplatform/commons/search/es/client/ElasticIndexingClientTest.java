@@ -97,6 +97,36 @@ public class ElasticIndexingClientTest {
     assertTrue(failure.getMessage(), failure.getMessage().contains("notes_v1") && failure.getMessage().contains("503"));
   }
 
+  @Test
+  public void testAPipelineRefusedForNowFails() {
+    for (int status : new int[] { 429, 500, 503 }) {
+      // The question on the pipeline, then its creation
+      assertThrows(ElasticClientException.class, () -> createPipeline(status, 200));
+      assertThrows(ElasticClientException.class, () -> createPipeline(404, status));
+    }
+  }
+
+  @Test
+  public void testAPipelineRefusedForGoodIsOnlyLogged() {
+    createPipeline(403, 200);
+    createPipeline(404, 400);
+  }
+
+  /** Asks to create a pipeline, with the statuses of the question on it and of its creation. */
+  private void createPipeline(int existenceStatus, int creationStatus) {
+    new ElasticIndexingClient(new ElasticIndexingAuditTrail()) {
+      @Override
+      protected ElasticResponse sendHttpGetRequest(String url) {
+        return new ElasticResponse("{}", existenceStatus);
+      }
+
+      @Override
+      protected ElasticResponse sendHttpPutRequest(String url, String content) {
+        return new ElasticResponse("{}", creationStatus);
+      }
+    }.sendCreateAttachmentPipelineRequest("notes_v2", "attachment", "{}");
+  }
+
   /** A client whose every question gets this answer. */
   private ElasticIndexingClient clientAnswering(int status, String body) {
     return new ElasticIndexingClient(new ElasticIndexingAuditTrail()) {

@@ -294,6 +294,43 @@ public class ElasticOperationProcessorTest {
   }
 
   @Test
+  public void process_ingestPipelineRefusedForNow_asksForItAgainAtTheNextTry() {
+    // Given: a search server too busy to create the ingest pipeline at start
+    Deque<Integer> creationStatuses = new ArrayDeque<>(List.of(429, 200));
+    List<String> creations = new ArrayList<>();
+    ElasticIndexingClient client = new ElasticIndexingClient(new ElasticIndexingAuditTrail()) {
+      @Override
+      protected ElasticResponse sendHttpGetRequest(String url) {
+        String path = url.substring(urlClient.length());
+        if (path.isEmpty()) {
+          return new ElasticResponse("{\"cluster_uuid\":\"gWc1k3VgRpyL\",\"version\":{\"number\":\"8.6.0\"}}", 200);
+        }
+        return new ElasticResponse("{}", path.equals("/post") ? 200 : 404);
+      }
+
+      @Override
+      protected ElasticResponse sendHttpPutRequest(String url, String content) {
+        creations.add(url.substring(urlClient.length()));
+        return new ElasticResponse("{}", creationStatuses.remove());
+      }
+    };
+    ElasticIndexingOperationProcessor processor = newProcessor(client);
+    processor.addConnector(elasticIndexingServiceConnector);
+    when(elasticIndexingServiceConnector.getIndexAlias()).thenReturn("post");
+    when(elasticIndexingServiceConnector.isNeedIngestPipeline()).thenReturn(true);
+    when(elasticIndexingServiceConnector.getPipelineName()).thenReturn("attachment");
+    when(elasticIndexingServiceConnector.getAttachmentProcessor()).thenReturn("{}");
+
+    // When
+    processor.start();
+    processor.process();
+
+    // Then: asked again, and the queue is read once it's there
+    assertEquals(List.of("/_ingest/pipeline/attachment", "/_ingest/pipeline/attachment"), creations);
+    verify(indexingOperationDAO).findAllFirst(anyInt());
+  }
+
+  @Test
   public void process_alreadyInitialized_doesNotInitializeAgain() {
     elasticIndexingOperationProcessor.addConnector(elasticIndexingServiceConnector);
 
