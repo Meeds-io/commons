@@ -431,6 +431,7 @@ class NotificationServiceImplTest {
     verify(webLifecycle, times(3)).process(any(NotificationContext.class), any(String[].class));
     verify(entityManager, never()).clear();
     verify(identityTransaction, never()).endRequest(any());
+    verify(identityTransaction, never()).startRequest(any());
   }
 
   /**
