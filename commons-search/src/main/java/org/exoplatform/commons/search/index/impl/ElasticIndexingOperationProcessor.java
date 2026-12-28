@@ -233,7 +233,9 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
     // timestamp older than the timestamp of
     // start of processing
     indexingOperationDAO.deleteAllIndexingOperationsHavingIdLessThanOrEqual(maxIndexingOperationId);
-    operationsToRequeue.forEach(indexingOperationDAO::create);
+    if (!operationsToRequeue.isEmpty()) {
+      indexingOperationDAO.createAll(new ArrayList<>(operationsToRequeue));
+    }
 
     // clear entity manager content after each bulk
     entityManagerService.getEntityManager().clear();

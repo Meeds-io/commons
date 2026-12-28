@@ -695,7 +695,7 @@ public class ElasticOperationProcessorTest {
     verify(elasticIndexingClient).sendCreateDocOnPipeline("file_alias", "1", "file_pipeline", "former content");
     InOrder order = inOrder(indexingOperationDAO);
     order.verify(indexingOperationDAO).deleteAllIndexingOperationsHavingIdLessThanOrEqual(3L);
-    order.verify(indexingOperationDAO).create(any(IndexingOperation.class));
+    order.verify(indexingOperationDAO).createAll(anyList());
     assertEquals(1, queue.size());
     assertEquals("1", queue.get(0).getEntityId());
     assertEquals("post", queue.get(0).getEntityIndex());
@@ -723,7 +723,7 @@ public class ElasticOperationProcessorTest {
 
     // Then
     verify(elasticIndexingClient).sendCreateDocOnPipeline("file_alias", "1", "file_pipeline", "document 1");
-    verify(indexingOperationDAO, never()).create(any(IndexingOperation.class));
+    verify(indexingOperationDAO, never()).createAll(anyList());
     assertTrue(queue.isEmpty());
   }
 
@@ -739,7 +739,7 @@ public class ElasticOperationProcessorTest {
 
     // Then
     verify(elasticIndexingClient).sendCUDRequest("update 1\n");
-    verify(indexingOperationDAO, never()).create(any(IndexingOperation.class));
+    verify(indexingOperationDAO, never()).createAll(anyList());
     assertTrue(queue.isEmpty());
   }
 
@@ -766,7 +766,7 @@ public class ElasticOperationProcessorTest {
     // Then: the create is the only request reading the document
     verify(elasticContentRequestBuilder, times(1)).getCreatePipelineDocumentRequestContent(elasticIndexingServiceConnector, "1");
     verify(elasticContentRequestBuilder).getDeleteDocumentRequestContent(elasticIndexingServiceConnector, "1");
-    verify(indexingOperationDAO, never()).create(any(IndexingOperation.class));
+    verify(indexingOperationDAO, never()).createAll(anyList());
     assertTrue(queue.isEmpty());
   }
 
@@ -887,12 +887,14 @@ public class ElasticOperationProcessorTest {
       queue.removeIf(operation -> operation.getId() <= maxId);
       return null;
     }).when(indexingOperationDAO).deleteAllIndexingOperationsHavingIdLessThanOrEqual(anyLong());
-    lenient().when(indexingOperationDAO.create(any(IndexingOperation.class))).thenAnswer(invocation -> {
-      IndexingOperation operation = invocation.getArgument(0);
-      operation.setId(++lastId[0]);
-      queue.add(operation);
-      return operation;
-    });
+    lenient().doAnswer(invocation -> {
+      List<IndexingOperation> created = invocation.getArgument(0);
+      created.forEach(operation -> {
+        operation.setId(++lastId[0]);
+        queue.add(operation);
+      });
+      return null;
+    }).when(indexingOperationDAO).createAll(anyList());
     return queue;
   }
 
