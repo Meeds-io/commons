@@ -880,7 +880,7 @@ public class ElasticOperationProcessorTest {
     // Then: one request for the document, and every row is removed
     verify(elasticContentRequestBuilder, times(1)).getCreateDocumentRequestContent(elasticIndexingServiceConnector, "1");
     verify(elasticIndexingClient).sendCUDRequest("create 1\n");
-    verify(indexingOperationDAO, never()).create(any(IndexingOperation.class));
+    verify(indexingOperationDAO, never()).createAll(anyList());
     assertTrue(queue.isEmpty());
   }
 
@@ -897,7 +897,7 @@ public class ElasticOperationProcessorTest {
 
     // Then: one request, and nothing is queued again
     verify(elasticIndexingClient, times(1)).sendCreateDocOnPipeline("file_alias", "1", "file_pipeline", "document 1");
-    verify(indexingOperationDAO, never()).create(any(IndexingOperation.class));
+    verify(indexingOperationDAO, never()).createAll(anyList());
     assertTrue(queue.isEmpty());
   }
 
