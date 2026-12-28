@@ -19,11 +19,19 @@
 package org.exoplatform.settings.impl;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockedStatic;
 
 import org.exoplatform.commons.api.notification.model.UserSetting;
 import org.exoplatform.services.cache.CacheService;
@@ -31,6 +39,8 @@ import org.exoplatform.services.cache.concurrent.ConcurrentFIFOExoCache;
 import org.exoplatform.services.listener.ListenerService;
 import org.exoplatform.settings.jpa.CacheUserSettingServiceImpl;
 import org.exoplatform.settings.jpa.JPAUserSettingServiceImpl;
+
+import io.meeds.common.TransactionCallbacks;
 
 public class CacheUserSettingTest {
 
@@ -146,6 +156,84 @@ public class CacheUserSettingTest {
 
     cacheUserSettingServiceImpl.get(USER_ID);
     verify(userSettingServiceImpl, times(2)).get(USER_ID);
+  }
+
+  /**
+   * A read made while the write runs caches the settings as they were: they are
+   * evicted once it is done, whichever write it is, and even when it fails.
+   */
+  @Test
+  public void testAReadDuringAWriteIsEvictedAfterIt() {
+    doAnswer(i -> cacheUserSettingServiceImpl.get(USER_ID)).when(userSettingServiceImpl).save(userSetting);
+    doAnswer(i -> cacheUserSettingServiceImpl.get(USER_ID)).when(userSettingServiceImpl).saveLastReadDate(USER_ID, 1L);
+    doAnswer(i -> cacheUserSettingServiceImpl.get(USER_ID)).when(userSettingServiceImpl).setUserEnabled(USER_ID, true);
+    doAnswer(i -> {
+      cacheUserSettingServiceImpl.get(USER_ID);
+      throw new IllegalStateException("write failure");
+    }).when(userSettingServiceImpl).disableChannelPlugin(USER_ID, "channel", "type");
+
+    cacheUserSettingServiceImpl.save(userSetting);
+    assertNotCached();
+    cacheUserSettingServiceImpl.saveLastReadDate(USER_ID, 1L);
+    assertNotCached();
+    cacheUserSettingServiceImpl.setUserEnabled(USER_ID, true);
+    assertNotCached();
+    assertThrows(IllegalStateException.class, () -> cacheUserSettingServiceImpl.disableChannelPlugin(USER_ID, "channel", "type"));
+    assertNotCached();
+  }
+
+  /** Inside a transaction, a read made before the commit is evicted once it completes */
+  @Test
+  public void testAReadBeforeTheCommitIsEvictedOnceTheTransactionCompletes() {
+    List<Runnable> completions = new ArrayList<>();
+    try (MockedStatic<TransactionCallbacks> callbacks = mockStatic(TransactionCallbacks.class)) {
+      callbacks.when(() -> TransactionCallbacks.afterCompletion(any(Runnable.class))).thenAnswer(i -> completions.add(i.getArgument(0)));
+
+      cacheUserSettingServiceImpl.save(userSetting);
+    }
+    cacheUserSettingServiceImpl.get(USER_ID);
+
+    completions.forEach(Runnable::run);
+
+    assertNotCached();
+  }
+
+  /** A load in flight when the settings are written does not cache what it read before */
+  @Test
+  public void testALoadInFlightDoesNotCacheWhatItReadBeforeAWrite() {
+    AtomicBoolean writing = new AtomicBoolean();
+    when(userSettingServiceImpl.get(USER_ID)).thenAnswer(i -> {
+      if (writing.compareAndSet(false, true)) {
+        cacheUserSettingServiceImpl.saveLastReadDate(USER_ID, 1L);
+      }
+      return userSetting;
+    });
+
+    cacheUserSettingServiceImpl.get(USER_ID);
+
+    assertNotCached();
+  }
+
+  /** Every channel skips a recipient whose settings are null, and goes on with the others */
+  @Test
+  public void testSettingsThatCanNotBeLoadedAreNull() {
+    when(userSettingServiceImpl.get(USER_ID)).thenThrow(new IllegalStateException("read failure"));
+
+    assertNull(cacheUserSettingServiceImpl.get(USER_ID));
+  }
+
+  /** Another node may have changed what this one holds in its cache */
+  @Test
+  public void testATypeIsReadFromTheStoreWhateverTheCacheHolds() {
+    userSetting.setChannelPlugins("channel", List.of("type"));
+    cacheUserSettingServiceImpl.get(USER_ID);
+    when(userSettingServiceImpl.isChannelPluginStoredActive(USER_ID, "channel", "type")).thenReturn(false);
+
+    assertFalse(cacheUserSettingServiceImpl.isChannelPluginStoredActive(USER_ID, "channel", "type"));
+  }
+
+  private void assertNotCached() {
+    assertNull(cacheService.getCacheInstance(CacheUserSettingServiceImpl.CACHE_NAME).get(USER_ID));
   }
 
 }

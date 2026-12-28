@@ -165,6 +165,32 @@ public class JPAUserSettingServiceImpl extends AbstractService implements UserSe
   }
 
   @Override
+  public boolean isChannelPluginStoredActive(String username, String channelId, String pluginId) {
+    SettingValue<?> stored = settingService.getFromStore(USER.id(username), NOTIFICATION_SCOPE, getChannelProperty(channelId));
+    List<String> plugins = stored == null || stored.getValue() == null ? getDefaultSettings().getPlugins(channelId)
+                                                                       : getArrayListValue(stored.getValue().toString(), new ArrayList<>());
+    return plugins.contains(pluginId);
+  }
+
+  /**
+   * {@inheritDoc}
+   * <p>
+   * A user who never saved their settings has no list stored for the channel:
+   * the one stored then is the list they have by default, without the type, as
+   * a stored list replaces the default one whole.
+   */
+  @Override
+  public void disableChannelPlugin(String username, String channelId, String pluginId) {
+    // Read before the change, which reads no setting
+    List<String> defaultPlugins = getDefaultSettings().getPlugins(channelId);
+    settingService.update(USER.id(username), NOTIFICATION_SCOPE, getChannelProperty(channelId), stored -> {
+      List<String> plugins = stored == null ? defaultPlugins : getArrayListValue(stored, new ArrayList<>());
+      return NotificationUtils.listToString(plugins.stream().filter(plugin -> !pluginId.equals(plugin)).toList(), VALUE_PATTERN);
+    });
+    broadcastEvent(USER_NOTIFICATION_MODIFIED_EVENT, get(username));
+  }
+
+  @Override
   public UserSetting get(String userId) {// NOSONAR
     UserSetting userSettings = getDefaultSettings();
     userSettings.setUserId(userId);

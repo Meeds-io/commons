@@ -25,18 +25,24 @@ import java.util.Objects;
 
 import org.exoplatform.commons.api.notification.model.UserSetting;
 import org.exoplatform.commons.api.notification.service.setting.UserSettingService;
+import org.exoplatform.commons.cache.future.FutureExoCache;
+import org.exoplatform.commons.cache.future.Loader;
 import org.exoplatform.services.cache.CacheService;
 import org.exoplatform.services.cache.ExoCache;
-import org.exoplatform.services.cache.future.FutureExoCache;
-import org.exoplatform.services.cache.future.Loader;
 import org.exoplatform.services.listener.Event;
 import org.exoplatform.services.listener.Listener;
 import org.exoplatform.services.listener.ListenerService;
+import org.exoplatform.services.log.ExoLogger;
+import org.exoplatform.services.log.Log;
 import org.exoplatform.services.organization.User;
+
+import io.meeds.common.TransactionCallbacks;
 
 public class CacheUserSettingServiceImpl implements UserSettingService {
 
   public static final String                                      CACHE_NAME = "commons.UserSettingService";
+
+  private static final Log                                        LOG        = ExoLogger.getLogger(CacheUserSettingServiceImpl.class);
 
   private UserSettingService                                      userSettingService;
 
@@ -84,14 +90,13 @@ public class CacheUserSettingServiceImpl implements UserSettingService {
     if (notificationSetting == null) {
       throw new IllegalArgumentException("notificationSetting argument is null");
     }
-    userSettingCache.remove(notificationSetting.getUserId());
-    userSettingService.save(notificationSetting);
+    write(notificationSetting.getUserId(), () -> userSettingService.save(notificationSetting));
   }
 
   @Override
   public UserSetting get(String userId) {
     String stamp = discardCachedSettingsOnDefaultsChange();
-    UserSetting userSetting = userSettingFutureCache.get(userSettingService, userId);
+    UserSetting userSetting = load(userId);
     if (!Objects.equals(stamp, jpaUserSettingService.getDefaultSettingsStamp())) {
       // The defaults changed while this entry was loaded, which clearing the
       // cache does not cancel: the entry derives from the old defaults
@@ -118,20 +123,65 @@ public class CacheUserSettingServiceImpl implements UserSettingService {
 
   @Override
   public void saveLastReadDate(String userId, Long time) {
-    userSettingCache.remove(userId);
-    userSettingService.saveLastReadDate(userId, time);
+    write(userId, () -> userSettingService.saveLastReadDate(userId, time));
   }
 
   @Override
   public void setUserEnabled(String username, boolean enabled) {
-    userSettingCache.remove(username);
-    userSettingService.setUserEnabled(username, enabled);
+    write(username, () -> userSettingService.setUserEnabled(username, enabled));
+  }
+
+  @Override
+  public boolean isChannelPluginStoredActive(String username, String channelId, String pluginId) {
+    return userSettingService.isChannelPluginStoredActive(username, channelId, pluginId);
+  }
+
+  @Override
+  public void disableChannelPlugin(String username, String channelId, String pluginId) {
+    write(username, () -> userSettingService.disableChannelPlugin(username, channelId, pluginId));
   }
 
   @Override
   public void clearDefaultSetting() {
     userSettingCache.clearCache();
     userSettingService.clearDefaultSetting();
+  }
+
+  /**
+   * @return the user's settings, null when they can't be loaded: every channel
+   *         skips that recipient then, and goes on with the others
+   */
+  private UserSetting load(String userId) {
+    try {
+      return userSettingFutureCache.get(userSettingService, userId);
+    } catch (RuntimeException e) {
+      LOG.error("The notification settings of user {} can't be loaded", userId, e);
+      return null;
+    }
+  }
+
+  /**
+   * Evicts the user's settings before the write, which may notify of itself,
+   * after it, even failed, and again once the transaction completes: inside
+   * one, a read made before the commit caches the former settings again. The
+   * load in flight on this node is forgotten each time, so that it doesn't put
+   * them back; one in flight on another node keeps them until they expire.
+   */
+  private void write(String userId, Runnable write) {
+    evict(userId);
+    try {
+      write.run();
+    } finally {
+      evict(userId);
+      TransactionCallbacks.afterCompletion(() -> evict(userId));
+    }
+  }
+
+  private void evict(String userId) {
+    if (userId != null) {
+      userSettingFutureCache.removeFuture(userId);
+      userSettingCache.remove(userId);
+    }
   }
 
   /**

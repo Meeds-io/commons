@@ -55,6 +55,7 @@ import org.exoplatform.commons.api.settings.SettingValue;
 import org.exoplatform.commons.api.settings.data.Context;
 import org.exoplatform.commons.api.settings.data.Scope;
 import org.exoplatform.commons.notification.channel.MailChannel;
+import org.exoplatform.commons.notification.channel.WebChannel;
 import org.exoplatform.commons.notification.impl.AbstractService;
 import org.exoplatform.commons.notification.impl.NotificationContextImpl;
 import org.exoplatform.commons.utils.CommonsUtils;
@@ -562,6 +563,94 @@ public class JPAUserSettingServiceTest extends BaseTest {
     cached.get(username);
 
     assertNull(cacheService.getCacheInstance(CacheUserSettingServiceImpl.CACHE_NAME).get(username));
+  }
+
+  /**
+   * The list stored for a user who had none replaces the default one whole: it
+   * holds every type on by default but the one turned off.
+   */
+  public void testDisableChannelPluginKeepsTheOtherDefaultTypesOfAUserWithNoSettings() throws Exception {
+    String username = "disable.defaults@example.com";
+    PluginConfig otherConfig = createDefaultPluginConfig("otherType");
+    PluginConfig thirdConfig = createDefaultPluginConfig("thirdType");
+    pluginSettingServiceImpl.registerPluginConfig(otherConfig);
+    pluginSettingServiceImpl.registerPluginConfig(thirdConfig);
+    userSettingService.clearDefaultSetting();
+    try {
+      List<String> defaults = userSettingService.get(username).getPlugins(MailChannel.ID);
+      assertTrue(defaults.containsAll(Arrays.asList(PLUGIN_ID, "otherType", "thirdType")));
+      List<String> webDefaults = userSettingService.get(username).getPlugins(WebChannel.ID);
+
+      userSettingService.disableChannelPlugin(username, MailChannel.ID, "otherType");
+
+      UserSetting userSetting = userSettingService.get(username);
+      assertFalse(userSetting.isActive(MailChannel.ID, "otherType"));
+      assertEquals(defaults.stream().filter(plugin -> !"otherType".equals(plugin)).toList(), userSetting.getPlugins(MailChannel.ID));
+      assertEquals(webDefaults, userSetting.getPlugins(WebChannel.ID));
+      assertTrue(userSetting.isChannelGloballyActive(MailChannel.ID));
+    } finally {
+      pluginSettingServiceImpl.unregisterPluginConfig(otherConfig);
+      pluginSettingServiceImpl.unregisterPluginConfig(thirdConfig);
+      userSettingService.clearDefaultSetting();
+    }
+  }
+
+  public void testDisableChannelPluginChangesTheStoredListOfItsChannelAlone() throws Exception {
+    String username = "disable.stored@example.com";
+    UserSetting saved = createUserSetting(username, Arrays.asList("before", PLUGIN_ID, "after"));
+    saved.setChannelPlugins(WebChannel.ID, Arrays.asList(PLUGIN_ID));
+    saved.setMutedSpaces(Arrays.asList(12L));
+    userSettingService.save(saved);
+
+    userSettingService.disableChannelPlugin(username, MailChannel.ID, PLUGIN_ID);
+    userSettingService.disableChannelPlugin(username, MailChannel.ID, PLUGIN_ID);
+
+    UserSetting userSetting = userSettingService.get(username);
+    assertEquals(Arrays.asList("before", "after"), userSetting.getPlugins(MailChannel.ID));
+    assertEquals(Arrays.asList(PLUGIN_ID), userSetting.getPlugins(WebChannel.ID));
+    assertEquals(Arrays.asList(12L), userSetting.getMutedSpaces());
+  }
+
+  /** The upgrade of the users' settings adds a type at the end of the stored text, with no braces */
+  public void testDisableChannelPluginTurnsOffATypeAnUpgradeAdded() throws Exception {
+    String username = "disable.upgraded@example.com";
+    storeNotificationSetting(username, "exo:" + MailChannel.ID + "Channel", "{before},addedType");
+
+    userSettingService.disableChannelPlugin(username, MailChannel.ID, "addedType");
+
+    assertEquals(Arrays.asList("before"), userSettingService.get(username).getPlugins(MailChannel.ID));
+  }
+
+  /** The last type turned off leaves an empty list, not the default one */
+  public void testDisableChannelPluginOfTheOnlyTypeLeavesNone() throws Exception {
+    String username = "disable.last@example.com";
+    userSettingService.save(createUserSetting(username, Arrays.asList(PLUGIN_ID)));
+
+    userSettingService.disableChannelPlugin(username, MailChannel.ID, PLUGIN_ID);
+
+    assertTrue(userSettingService.get(username).getPlugins(MailChannel.ID).isEmpty());
+    // The empty list is the user's choice: another change starts from it
+    userSettingService.disableChannelPlugin(username, MailChannel.ID, "unknownType");
+    assertTrue(userSettingService.get(username).getPlugins(MailChannel.ID).isEmpty());
+  }
+
+  public void testATypeIsReadInTheStoredListOrInTheDefaultOne() throws Exception {
+    String username = "stored.active@example.com";
+    assertTrue(userSettingService.isChannelPluginStoredActive(username, MailChannel.ID, PLUGIN_ID));
+    assertFalse(userSettingService.isChannelPluginStoredActive(username, MailChannel.ID, "unknownType"));
+
+    userSettingService.disableChannelPlugin(username, MailChannel.ID, PLUGIN_ID);
+
+    assertFalse(userSettingService.isChannelPluginStoredActive(username, MailChannel.ID, PLUGIN_ID));
+    assertTrue(userSettingService.isChannelPluginStoredActive(username, WebChannel.ID, PLUGIN_ID));
+  }
+
+  private static PluginConfig createDefaultPluginConfig(String pluginId) {
+    PluginConfig config = new PluginConfig();
+    config.setPluginId(pluginId);
+    config.setGroupId(GROUP_PROVIDER_ID);
+    config.setDefaultConfig(Collections.singletonList(UserSetting.FREQUENCY.INSTANTLY.name()));
+    return config;
   }
 
   private JPAUserSettingServiceImpl otherNodeUserSettingService() throws Exception {
