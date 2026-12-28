@@ -81,6 +81,38 @@ public interface UserSettingService {
   void setUserEnabled(String username, boolean enabled);
 
   /**
+   * Reads whether a user has one notification type on for one channel from the
+   * store, never from a cache: {@link #get(String)} may answer, for a while,
+   * what the user has changed since on another node of the cluster. It says
+   * nothing of the user's status, nor of the channel being on for them.
+   *
+   * @param username the user
+   * @param channelId the channel
+   * @param pluginId the notification type
+   * @return whether the type is in the user's list for the channel, or in the
+   *         default one for a user who has no list stored
+   */
+  default boolean isChannelPluginStoredActive(String username, String channelId, String pluginId) {
+    UserSetting userSetting = get(username);
+    return userSetting != null && userSetting.getPlugins(channelId).contains(pluginId);
+  }
+
+  /**
+   * Turns one notification type off for a user on one channel, and changes
+   * nothing else of their settings: unlike {@link #save(UserSetting)}, which
+   * writes every channel, it undoes no other change made to them at the same
+   * time. It fails with an exception when the change can't be stored. No
+   * transaction may be active on the calling thread.
+   *
+   * @param username the user
+   * @param channelId the channel the type is turned off on
+   * @param pluginId the notification type
+   */
+  default void disableChannelPlugin(String username, String channelId, String pluginId) {
+    throw new UnsupportedOperationException("This user setting service can't turn one notification type off alone");
+  }
+
+  /**
    * Reset computed default setting for users
    */
   default void clearDefaultSetting() {}
