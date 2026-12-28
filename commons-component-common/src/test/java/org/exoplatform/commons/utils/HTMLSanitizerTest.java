@@ -513,4 +513,57 @@ public class HTMLSanitizerTest {
     String input = "<iframe src=\"https://www.youtube.com/embed/x\" allow=\"camera; microphone; geolocation; display-capture; payment; clipboard-write; web-share; accelerometer; gyroscope; usb; midi; screen-wake-lock\"></iframe>";
     assertEquals("<iframe src=\"https://www.youtube.com/embed/x\"></iframe>", HTMLSanitizer.sanitize(input));
   }
+
+  @Test
+  public void testFlexLayoutStylesAreKept() throws Exception {
+    String input = "<div style=\"display:flex;flex-direction:row;flex-wrap:wrap;gap:16px;justify-content:space-between;align-items:center\">"
+        + "<div style=\"flex:1 1 0;flex-grow:2;flex-shrink:0;flex-basis:30%;order:2;align-self:flex-start\">a</div></div>";
+    assertEquals("<div style=\"display:flex;flex-direction:row;flex-wrap:wrap;gap:16px;justify-content:space-between;align-items:center\">"
+        + "<div style=\"flex:1 1 0;flex-grow:2;flex-shrink:0;flex-basis:30%;order:2;align-self:flex-start\">a</div></div>",
+                 HTMLSanitizer.sanitize(input));
+  }
+
+  @Test
+  public void testGridLayoutStylesAreKept() throws Exception {
+    String input = "<div style=\"display:grid;grid-template-rows:auto auto;row-gap:8px;column-gap:4px;align-content:start\">"
+        + "<p style=\"grid-column:1 / 3;grid-row:2\">b</p></div>";
+    assertEquals("<div style=\"display:grid;grid-template-rows:auto auto;row-gap:8px;column-gap:4px;align-content:start\">"
+        + "<p style=\"grid-column:1 / 3;grid-row:2\">b</p></div>",
+                 HTMLSanitizer.sanitize(input));
+  }
+
+  @Test
+  public void testFrUnitIsKeptInGridTracks() throws Exception {
+    assertEquals("<div style=\"grid-template-columns:1fr 2fr\">c</div>",
+                 HTMLSanitizer.sanitize("<div style=\"grid-template-columns:1fr 2fr\">c</div>"));
+    assertEquals("<div style=\"grid-template-columns:repeat( 3 , 1fr )\">c</div>",
+                 HTMLSanitizer.sanitize("<div style=\"grid-template-columns:repeat(3, 1fr)\">c</div>"));
+    assertEquals("<div style=\"grid-template-columns:minmax( 200px , 1.5fr )\">c</div>",
+                 HTMLSanitizer.sanitize("<div style=\"grid-template-columns:minmax(200px, 1.5fr)\">c</div>"));
+  }
+
+  @Test
+  public void testLayoutStylesDropUrlsVariablesAndOtherFunctions() throws Exception {
+    assertEquals("<div>e</div>",
+                 HTMLSanitizer.sanitize("<div style=\"grid-template-columns:var(--columns)\">e</div>"));
+    assertEquals("<div>e</div>",
+                 HTMLSanitizer.sanitize("<div style=\"grid-template-columns:url(https://example.com/a.png)\">e</div>"));
+    assertEquals("<div>e</div>",
+                 HTMLSanitizer.sanitize("<div style=\"flex-basis:expression(alert(1))\">e</div>"));
+    String sanitized = HTMLSanitizer.sanitize("<div style=\"grid-template-columns:calc(10px + 1fr) fit-content(10px) 1fr\">e</div>");
+    assertFalse(sanitized, sanitized.contains("calc"));
+    assertFalse(sanitized, sanitized.contains("fit-content"));
+  }
+
+  @Test
+  public void testFrTextOutsideStylesIsUnchanged() throws Exception {
+    assertEquals("<p title=\"1fr\">1fr of 2dppx</p><div style=\"width:2dppx\">x</div>",
+                 HTMLSanitizer.sanitize("<p title=\"1fr\">1fr of 2dppx</p><div style=\"width:2dppx\">x</div>"));
+  }
+
+  @Test
+  public void testParagraphStyleClassesAreKept() throws Exception {
+    String input = "<p class=\"text-eyebrow\">a</p><p class=\"text-eyebrow-dot\">b</p><p class=\"text-badge\">c</p>";
+    assertEquals(input, HTMLSanitizer.sanitize(input));
+  }
 }
