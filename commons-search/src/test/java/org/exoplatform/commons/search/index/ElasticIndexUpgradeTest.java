@@ -951,6 +951,33 @@ public class ElasticIndexUpgradeTest {
   }
 
   @Test
+  public void anIndexDeletedUnderTheCopyJustStartedIsNotRecordedAndIsCreatedAgain() {
+    // Another server, which had read that no copy ran, deletes the new index
+    // while the copy just started writes into it
+    engine.afterNext(COPY_REQUEST, () -> {
+      engine.writeCopies();
+      engine.sendDeleteIndexRequest(NEW_INDEX);
+      engine.writeCopies();
+    });
+    Server server = new Server(connector("wiki-page"));
+
+    server.process();
+    server.process();
+
+    assertEquals(1, engine.count(COPY));
+    server.assertQueueWaits();
+
+    engine.completeCopies();
+    server.process();
+    server.process();
+    engine.completeCopies();
+    server.process();
+
+    assertUpgraded();
+    assertEquals(2, engine.count(COPY));
+  }
+
+  @Test
   public void aCopyOfAnotherIndexIsNeitherFollowedNorLeftInTheNewIndex() {
     Server server = new Server(connector("wiki-page"));
     // The copy of the upgrade runs, and its answer is lost

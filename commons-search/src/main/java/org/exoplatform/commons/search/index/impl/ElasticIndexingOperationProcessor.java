@@ -1169,6 +1169,12 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
     for (String pipeline : pipelines) {
       tasks.add(elasticIndexingClient.sendReindexTypeRequest(index, previousIndex, pipeline));
     }
+    // An index deleted under the copy is created again by its next write,
+    // without mapping: the state written above is gone, and the copy isn't
+    // recorded there, so that the index is created again once it has ended
+    if (!getMetaEntry(index, UPGRADE_META_KEY).containsKey(COPY_TASKS_KEY)) {
+      return;
+    }
     elasticIndexingClient.sendPutIndexMetaRequest(index, UPGRADE_META_KEY, Map.of(COPY_TASKS_KEY, tasks));
     loggedFailures.remove(indexAlias);
     loggedCopies.put(indexAlias, nanoTime.getAsLong());
@@ -1317,6 +1323,9 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
   /**
    * Queues the indexing from the database of the connectors that need it, then
    * gives the alias to the new index.
+   *
+   * The connectors of one alias share reindexOnUpgrade: the removal that one
+   * queues empties their shared index.
    *
    * @param copied false when the old index isn't copied: every entity is then
    *          indexed again from the database

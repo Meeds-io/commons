@@ -513,6 +513,7 @@ public class ElasticOperationProcessorTest {
                                                  initParams);
   }
 
+  @Test
   public void addConnector_ifNewConnector_connectorAdded() {
     //Given
     assertEquals(0, elasticIndexingOperationProcessor.getConnectors().size());
@@ -820,6 +821,7 @@ public class ElasticOperationProcessorTest {
     verifyNoMoreInteractions(elasticIndexingClient);
   }
 
+  @Test
   public void process_ifDeleteOperation_allNewestUpdateOperationsWithSameEntityIdStillInQueueShouldBeCanceled() throws ParseException {
     //Given
     SimpleDateFormat sdf = new SimpleDateFormat("dd/MM/yyyy");

@@ -36,7 +36,6 @@ import org.exoplatform.commons.search.es.client.ElasticIndexingAuditTrail;
 import org.exoplatform.commons.search.index.impl.ElasticIndexingOperationProcessor;
 import org.exoplatform.commons.search.index.impl.ElasticIndexingServiceConnector;
 import org.exoplatform.commons.testing.BaseCommonsTestCase;
-import org.exoplatform.container.PortalContainer;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.container.xml.ValueParam;
 
@@ -52,10 +51,9 @@ public class ElasticIndexUpgradeQueueTest extends BaseCommonsTestCase {
   private ElasticIndexingOperationProcessor processor;
 
   @Override
-  public void setUp() {
-    PortalContainer portalContainer = PortalContainer.getInstance();
-    indexingOperationDAO = portalContainer.getComponentInstanceOfType(IndexingOperationDAO.class);
-    begin();
+  public void setUp() throws Exception {
+    super.setUp();
+    indexingOperationDAO = getService(IndexingOperationDAO.class);
     engine = new FakeSearchEngine();
     engine.addIndex("notes_v1", "notes_alias", "1");
     connector = mock(ElasticIndexingServiceConnector.class);
@@ -75,7 +73,7 @@ public class ElasticIndexUpgradeQueueTest extends BaseCommonsTestCase {
                                                       engine,
                                                       contentRequestBuilder,
                                                       new ElasticIndexingAuditTrail(),
-                                                      portalContainer.getComponentInstanceOfType(EntityManagerService.class),
+                                                      getService(EntityManagerService.class),
                                                       initParams);
     processor.addConnector(connector);
     processor.start();
@@ -84,9 +82,9 @@ public class ElasticIndexUpgradeQueueTest extends BaseCommonsTestCase {
   }
 
   @Override
-  protected void tearDown() {
+  protected void tearDown() throws Exception {
     indexingOperationDAO.deleteAll();
-    end();
+    super.tearDown();
   }
 
   public void testAListingThatFailsLeavesNothingInTheQueue() {

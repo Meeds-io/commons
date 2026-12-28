@@ -104,6 +104,9 @@ class FakeSearchEngine extends ElasticIndexingClient {
 
   private final Set<String>        redIndexes  = new HashSet<>();
 
+  /** What others do right after a request */
+  private final Map<String, Runnable> followUps = new HashMap<>();
+
   private boolean                  formed      = true;
 
   /** The request as which the engine restarts, for a moment */
@@ -195,6 +198,11 @@ class FakeSearchEngine extends ElasticIndexingClient {
 
   void loadIndexes() {
     redIndexes.clear();
+  }
+
+  /** Runs the action once the next request equal to this one is done */
+  void afterNext(String request, Runnable action) {
+    followUps.put(request, action);
   }
 
   /** The next request equal to this one is done, and its answer is lost */
@@ -321,6 +329,10 @@ class FakeSearchEngine extends ElasticIndexingClient {
       return new ElasticResponse("{\"error\":{\"type\":\"refused\"},\"status\":500}", 500);
     }
     ElasticResponse response = apply(method, path, content);
+    Runnable followUp = followUps.remove(request);
+    if (followUp != null) {
+      followUp.run();
+    }
     if (lostOnce.remove(request)) {
       throw new ElasticClientException("Read timed out");
     }
