@@ -415,6 +415,30 @@ class CachedWebNotificationStorageClusterTest {
   }
 
   @Test
+  void aBadgeNumberReadBeforeTheRemovalOfTheOldNotificationsIsNotServedWhenItsLoadEndsAfterIt() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead badgeRead = new BlockedRead();
+    when(node.jpaStorage.getNumberOnBadge("john")).thenAnswer(badgeRead.thenReturn(2, 0));
+    when(node.jpaStorage.remove(30)).thenReturn(true);
+
+    changeWhileLoading(node, badgeRead, BADGE_NUMBER, () -> assertTrue(node.storage.remove(30)));
+
+    assertEquals(0, node.storage.getNumberOnBadge("john"));
+  }
+
+  @Test
+  void theCountsByPluginReadBeforeTheRemovalOfTheOldNotificationsAreNotServedWhenTheirLoadEndsAfterIt() throws Exception {
+    Node node = new Node(cluster);
+    BlockedRead countsRead = new BlockedRead();
+    when(node.jpaStorage.countUnreadByPlugin("john")).thenAnswer(countsRead.thenReturn(Map.of("LikePlugin", 2), Map.of()));
+    when(node.jpaStorage.remove(30)).thenReturn(true);
+
+    changeWhileLoading(node, countsRead, COUNTS_BY_PLUGIN, () -> assertTrue(node.storage.remove(30)));
+
+    assertEquals(Map.of(), node.storage.countUnreadByPlugin("john"));
+  }
+
+  @Test
   void aReaderThatArrivesDuringACountLoadOlderThanAChangeSeesTheChange() throws Exception {
     Node node = new Node(cluster);
     BlockedRead badgeRead = new BlockedRead();
