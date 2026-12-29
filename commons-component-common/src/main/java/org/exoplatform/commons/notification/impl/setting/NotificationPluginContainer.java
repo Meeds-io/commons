@@ -144,12 +144,8 @@ public class NotificationPluginContainer implements PluginContainer, Startable {
     //
     String templatePath = plugin.getTemplatePath();
     if (templatePath != null && templatePath.length() > 0) {
-      try {
-        String template = TemplateUtils.loadGroovyTemplate(templatePath);
-        plugin.setTemplateEngine(new LazyGroovyTemplate(gTemplateEngine, template, plugin.getId()));
-      } catch (Exception e) {
-        LOG.warn("Failed to build groovy template engine for: " + plugin.getId(), e);
-      }
+      String template = TemplateUtils.loadGroovyTemplate(templatePath);
+      plugin.setTemplateEngine(new LazyGroovyTemplate(gTemplateEngine, template, plugin.getId()));
     }
     
   }

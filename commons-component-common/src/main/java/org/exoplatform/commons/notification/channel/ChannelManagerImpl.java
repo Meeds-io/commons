@@ -157,16 +157,12 @@ public class ChannelManagerImpl implements ChannelManager, Startable {
       PluginKey pluginKey = entry.getKey();
       String templatePath = entry.getValue();
       if (templatePath != null && templatePath.length() > 0) {
-        try {
-          AbstractTemplateBuilder builder = builders.get(pluginKey);
-          if (builder != null) {
-            String template = TemplateUtils.loadGroovyTemplate(templatePath);
-            builder.setTemplateEngine(new LazyGroovyTemplate(gTemplateEngine,
-                                                             template,
-                                                             pluginKey.getId() + " templatePath: " + templatePath));
-          }
-        } catch (Exception e) {
-          LOG.warn("Failed to build groovy template engine for: " + pluginKey.getId() + " templatePath: " + templatePath, e);
+        AbstractTemplateBuilder builder = builders.get(pluginKey);
+        if (builder != null) {
+          String template = TemplateUtils.loadGroovyTemplate(templatePath);
+          builder.setTemplateEngine(new LazyGroovyTemplate(gTemplateEngine,
+                                                           template,
+                                                           pluginKey.getId() + " templatePath: " + templatePath));
         }
       }
     }
