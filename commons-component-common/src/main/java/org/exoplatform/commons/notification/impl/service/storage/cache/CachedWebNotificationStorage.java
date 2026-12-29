@@ -208,6 +208,9 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
       return removed;
     } finally {
       if(removed) {
+        // a count being loaded during the removal isn't kept
+        futureWebNotificationCountCache.clearFutures();
+        futureWebNotificationCountByPluginCache.clearFutures();
         webNotificationCache.clearCache();
         webNotificationCountCache.clearCache();
         webNotificationCountByPluginCache.clearCache();
