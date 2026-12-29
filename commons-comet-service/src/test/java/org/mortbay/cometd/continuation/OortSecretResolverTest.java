@@ -98,7 +98,8 @@ class OortSecretResolverTest {
     stubStored((NOW - OortSecretResolver.STORE_WINDOW_MILLIS) + ":" + ENCODED + "stored-secret");
 
     assertEquals("stored-secret", resolver.resolve(null));
-    verify(settingService, times(1)).get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY);
+    verify(settingService, times(1)).getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY);
+    verify(settingService, never()).setIfAbsent(any(), any(), any(), any());
     verify(settingService, never()).set(any(), any(), any(), any());
   }
 
@@ -107,7 +108,7 @@ class OortSecretResolverTest {
     stubStored(ENCODED + "stored-secret");
 
     assertEquals("stored-secret", resolver.resolve(null));
-    verify(settingService, times(1)).get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY);
+    verify(settingService, times(1)).getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY);
   }
 
   /**
@@ -117,11 +118,12 @@ class OortSecretResolverTest {
    */
   @Test
   void testANodeThatFoundAStoredSecretKeepsTheOneStoredDuringItsSettleDelay() throws Exception {
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenAnswer(invocation -> SettingValue.create((NOW - 1000) + ":" + ENCODED + "first-node-secret"))
                                                                                                              .thenAnswer(invocation -> SettingValue.create(NOW + ":" + ENCODED + "last-node-secret"));
 
     assertEquals("last-node-secret", resolver.resolve(null));
+    verify(settingService, never()).setIfAbsent(any(), any(), any(), any());
     verify(settingService, never()).set(any(), any(), any(), any());
   }
 
@@ -130,9 +132,10 @@ class OortSecretResolverTest {
     AtomicReference<SettingValue<?>> stored = new AtomicReference<>();
     doAnswer(invocation -> {
       stored.set(invocation.getArgument(3));
-      return null;
-    }).when(settingService).set(eq(Context.GLOBAL), eq(OortSecretResolver.SETTING_SCOPE), eq(OortSecretResolver.SETTING_KEY), any());
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+      return true;
+    }).when(settingService)
+      .setIfAbsent(eq(Context.GLOBAL), eq(OortSecretResolver.SETTING_SCOPE), eq(OortSecretResolver.SETTING_KEY), any());
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenAnswer(invocation -> stored.get());
 
     String secret = resolver.resolve("exo");
@@ -144,15 +147,15 @@ class OortSecretResolverTest {
 
   @Test
   void testAfterStoringTheDatabaseIsReadBack() throws Exception {
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenReturn(null)
                                                                                                              .thenAnswer(invocation -> SettingValue.create(ENCODED + "other-node-secret"));
 
     assertEquals("other-node-secret", resolver.resolve(" "));
 
     InOrder order = inOrder(settingService);
-    order.verify(settingService).set(any(), any(), any(), any());
-    order.verify(settingService).get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY);
+    order.verify(settingService).setIfAbsent(any(), any(), any(), any());
+    order.verify(settingService).getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY);
   }
 
   @Test
@@ -160,10 +163,10 @@ class OortSecretResolverTest {
     long[] times = new long[2];
     doAnswer(invocation -> {
       times[0] = System.nanoTime();
-      return null;
-    }).when(settingService).set(any(), any(), any(), any());
+      return true;
+    }).when(settingService).setIfAbsent(any(), any(), any(), any());
     AtomicInteger reads = new AtomicInteger();
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY)).thenAnswer(invocation -> {
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY)).thenAnswer(invocation -> {
       if (reads.incrementAndGet() == 1) {
         return null;
       }
@@ -178,8 +181,8 @@ class OortSecretResolverTest {
 
   @Test
   void testAFailedStoreReadsTheOtherNodeSecret() throws Exception {
-    doThrow(new IllegalStateException("duplicate key")).when(settingService).set(any(), any(), any(), any());
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+    doThrow(new IllegalStateException("database down")).when(settingService).setIfAbsent(any(), any(), any(), any());
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenReturn(null)
                                                                                                              .thenAnswer(invocation -> SettingValue.create(ENCODED + "other-node-secret"));
 
@@ -192,16 +195,17 @@ class OortSecretResolverTest {
    */
   @Test
   void testAReadThatFailsStoresNothingAndResolvesNoSecret() throws Exception {
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenThrow(new IllegalStateException("database down"));
 
     assertNull(resolver.resolve(null));
+    verify(settingService, never()).setIfAbsent(any(), any(), any(), any());
     verify(settingService, never()).set(any(), any(), any(), any());
   }
 
   @Test
   void testAReadBackThatFailsResolvesNoSecret() throws Exception {
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenReturn(null)
                                                                                                              .thenThrow(new IllegalStateException("database down"));
 
@@ -213,6 +217,7 @@ class OortSecretResolverTest {
     stubStored("stored-secret");
 
     assertNull(resolver.resolve(null));
+    verify(settingService, never()).setIfAbsent(any(), any(), any(), any());
     verify(settingService, never()).set(any(), any(), any(), any());
   }
 
@@ -221,12 +226,13 @@ class OortSecretResolverTest {
     stubStored(ENCODED + "exo");
 
     assertNull(resolver.resolve(null));
+    verify(settingService, never()).setIfAbsent(any(), any(), any(), any());
     verify(settingService, never()).set(any(), any(), any(), any());
   }
 
   @Test
   void testAReadBackValueThisNodeCannotDecodeIsNotUsed() throws Exception {
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenReturn(null)
                                                                                                              .thenAnswer(invocation -> SettingValue.create("other-node-secret"));
 
@@ -235,12 +241,13 @@ class OortSecretResolverTest {
 
   @Test
   void testABlankStoredValueIsReplaced() throws Exception {
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenAnswer(invocation -> SettingValue.create(" "))
                                                                                                              .thenAnswer(invocation -> SettingValue.create(ENCODED + "new-secret"));
 
     assertEquals("new-secret", resolver.resolve(null));
     verify(settingService).set(any(), any(), any(), any());
+    verify(settingService, never()).setIfAbsent(any(), any(), any(), any());
   }
 
   @Test
@@ -252,7 +259,7 @@ class OortSecretResolverTest {
   }
 
   private void stubStored(String secret) {
-    when(settingService.get(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
+    when(settingService.getFromStore(Context.GLOBAL, OortSecretResolver.SETTING_SCOPE, OortSecretResolver.SETTING_KEY))
                                                                                                              .thenAnswer(invocation -> SettingValue.create(secret));
   }
 }
