@@ -28,6 +28,11 @@
  * iframe src. Where content is rendered, a player shows as a click-to-play
  * facade, so a page with several videos loads none of them until one is
  * played.
+ *
+ * On a site that asks its visitors for their consent (social's consent.js), an
+ * external iframe whose category isn't accepted shows a message and a button
+ * that accepts it, and nothing is requested from its provider before that, not
+ * even a thumbnail.
  */
 (function() {
   const YOUTUBE_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com', 'www.youtube-nocookie.com'];
@@ -36,6 +41,9 @@
   const VIMEO_ID = /^\d{1,12}$/;
   const VIMEO_HASH = /^[0-9a-f]{6,20}$/;
   const GATED_IFRAME_HOST = 'if-cdn.com';
+  // The key the external iframes of a text have in the consent rules of a site
+  const CONSENT_ITEM = 'embed-video';
+  const BLOCKED_ATTRIBUTE = 'data-consent-blocked';
   const PLAYER_HOSTS = ['www.youtube-nocookie.com', 'player.vimeo.com'];
 
   function parseUrl(url) {
@@ -245,6 +253,80 @@
       + '</span></a></body></html>';
   }
 
+  let playLabelTemplate = null;
+
+  // Without the script that holds the visitor's choice, nothing is accepted
+  function isAwaitingConsent() {
+    return !!window.eXo?.env?.portal?.siteConsent && !window.eXo.consent?.isItemAccepted(CONSENT_ITEM);
+  }
+
+  function getLabel(key, defaultLabel) {
+    return window.vueI18nMessages?.[key] || defaultLabel;
+  }
+
+  // The iframe keeps its src, that its srcdoc wins over: nothing is requested
+  // from it, and a content read back from the page holds its embed unchanged
+  function block(iframe) {
+    const isVideo = !!getPlayerUrl(iframe.getAttribute('src'));
+    const message = isVideo ? getLabel('richeditor.videoEmbed.blocked', 'This video is blocked by your cookie choice')
+      : getLabel('richeditor.contentEmbed.blocked', 'This content is blocked by your cookie choice');
+    const buttonLabel = isVideo ? getLabel('richeditor.videoEmbed.load', 'Load video') : getLabel('richeditor.contentEmbed.load', 'Load content');
+    // The author's title, given back once unblocked
+    iframe.setAttribute(BLOCKED_ATTRIBUTE, iframe.getAttribute('title') || '');
+    iframe.setAttribute('title', message);
+    iframe.setAttribute('srcdoc', '<!doctype html><html style="height:100%"><body style="margin:0;height:100%">'
+      + '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;box-sizing:border-box;width:100%;height:100%;padding:8px;background:#36425a;color:#fff;font:bold 14px Helvetica,Arial,sans-serif;text-align:center">'
+      + `<div>${escapeAttribute(message)}</div>`
+      + `<button type="button" class="site-consent-load" style="padding:8px 16px;border:0;border-radius:4px;background:#fff;color:#20282c;font:inherit;cursor:pointer">${escapeAttribute(buttonLabel)}</button>`
+      + '</div></body></html>');
+  }
+
+  function clearBlock(iframe) {
+    if (iframe.hasAttribute(BLOCKED_ATTRIBUTE)) {
+      const title = iframe.getAttribute(BLOCKED_ATTRIBUTE);
+      iframe.removeAttribute(BLOCKED_ATTRIBUTE);
+      iframe.removeAttribute('srcdoc');
+      if (title) {
+        iframe.setAttribute('title', title);
+      } else {
+        iframe.removeAttribute('title');
+      }
+    }
+  }
+
+  function unblock(iframe) {
+    clearBlock(iframe);
+    showFacade(iframe);
+  }
+
+  function acceptOnClick(iframe) {
+    // The layout editors block nothing. A sanitizer blocks the iframe before it is in the page: it is known here only
+    if (iframe.closest('.layout-application[data-storage-id]')) {
+      unblock(iframe);
+      return;
+    }
+    iframe.contentDocument?.querySelector('button')?.addEventListener('click', () => {
+      const consent = window.eXo.consent;
+      if (consent) {
+        // Every blocked iframe of the page is unblocked, this one plays
+        consent.accept(consent.getItemCategory(CONSENT_ITEM));
+      } else {
+        // The script that holds the choice didn't load: this content alone is shown, as asked
+        unblock(iframe);
+      }
+      const playerUrl = getPlayerUrl(iframe.getAttribute('src'));
+      if (playerUrl && !iframe.hasAttribute(BLOCKED_ATTRIBUTE)) {
+        play(iframe, playerUrl);
+      }
+    });
+  }
+
+  document.addEventListener('site-consent-changed', () => {
+    if (!isAwaitingConsent()) {
+      document.querySelectorAll(`iframe[${BLOCKED_ATTRIBUTE}]`).forEach(unblock);
+    }
+  });
+
   /**
    * Shows a YouTube or Vimeo player iframe as a click-to-play facade: the
    * iframe's srcdoc, which wins over its src, holds the video's thumbnail (a
@@ -254,7 +336,8 @@
    * loads the player in the same iframe, started (playOnClick). The play
    * control's label is also the iframe's title until the click, which titles
    * the iframe with the provider's name. An iframe whose src is not a
-   * supported video is left unchanged. Meant for an HTML sanitizer's
+   * supported video is left unchanged. Any iframe awaiting the visitor's
+   * consent shows as blocked instead. Meant for an HTML sanitizer's
    * afterSanitizeAttributes hook, once its iframe host check has passed: the
    * sanitizer would remove the srcdoc attribute.
    *
@@ -267,9 +350,20 @@
     if (iframe?.nodeName !== 'IFRAME') {
       return;
     }
+    playLabelTemplate = labelTemplate;
+    // A content saved from an editor that showed it as blocked
+    clearBlock(iframe);
+    if (isAwaitingConsent()) {
+      block(iframe);
+    } else {
+      showFacade(iframe);
+    }
+  }
+
+  function showFacade(iframe) {
     const playerUrl = getPlayerUrl(iframe.getAttribute('src'));
     if (playerUrl) {
-      const label = getPlayLabel(playerUrl, labelTemplate);
+      const label = getPlayLabel(playerUrl, playLabelTemplate);
       iframe.setAttribute('srcdoc', getFacadeHtml(playerUrl, label));
       iframe.setAttribute('title', label);
     }
@@ -311,23 +405,31 @@
     if (iframe?.nodeName !== 'IFRAME' || !iframe.hasAttribute('srcdoc')) {
       return;
     }
+    if (iframe.hasAttribute(BLOCKED_ATTRIBUTE)) {
+      acceptOnClick(iframe);
+      return;
+    }
     const playerUrl = getPlayerUrl(iframe.getAttribute('src'));
     const facade = playerUrl && iframe.contentDocument;
     if (facade) {
       showVimeoThumbnail(facade, playerUrl);
       facade.addEventListener('click', clickEvent => {
         clickEvent.preventDefault();
-        // The iframe's own src, which the host check kept, with every
-        // parameter its author saved: only the srcdoc needs the canonical URL
-        iframe.setAttribute('src', getSavedAutoplayUrl(iframe.getAttribute('src')) || getAutoplayUrl(playerUrl));
-        if (!iframe.hasAttribute('allow')) {
-          iframe.setAttribute('allow', 'autoplay; encrypted-media; fullscreen; picture-in-picture');
-        }
-        iframe.removeAttribute('srcdoc');
-        // The frame now holds the player, not the play control
-        iframe.setAttribute('title', getProviderName(playerUrl));
+        play(iframe, playerUrl);
       }, {once: true});
     }
+  }
+
+  function play(iframe, playerUrl) {
+    // The iframe's own src, which the host check kept, with every
+    // parameter its author saved: only the srcdoc needs the canonical URL
+    iframe.setAttribute('src', getSavedAutoplayUrl(iframe.getAttribute('src')) || getAutoplayUrl(playerUrl));
+    if (!iframe.hasAttribute('allow')) {
+      iframe.setAttribute('allow', 'autoplay; encrypted-media; fullscreen; picture-in-picture');
+    }
+    iframe.removeAttribute('srcdoc');
+    // The frame now holds the player, not the play control
+    iframe.setAttribute('title', getProviderName(playerUrl));
   }
   document.addEventListener('load', playOnClick, true);
 
