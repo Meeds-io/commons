@@ -1267,6 +1267,12 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
       }
       elasticIndexingClient.sendDeleteIndexRequest(index);
     } else if (stateKept && running.others().isEmpty()) {
+      // Read again, as the copies were listed since: an index deleted meanwhile
+      // is created again by the copy, without its mapping, and nothing is
+      // recorded there
+      if (!getMetaEntry(index, UPGRADE_META_KEY).containsKey(COPY_TASKS_KEY)) {
+        return;
+      }
       elasticIndexingClient.sendPutIndexMetaRequest(index, UPGRADE_META_KEY, Map.of(COPY_TASKS_KEY, running.ofSource()));
       loggedCopies.put(indexAlias, nanoTime.getAsLong());
       LOG.info("A copy of index {} into {} runs already, tasks {}: the upgrade follows it",

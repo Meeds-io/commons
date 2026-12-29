@@ -70,6 +70,8 @@ public class ElasticIndexUpgradeTest {
 
   private static final String  COPY_REQUEST = COPY + "?wait_for_completion=false&refresh=true";
 
+  private static final String  RUNNING_COPIES_REQUEST = "GET /_tasks?actions=*reindex&detailed=true";
+
   private FakeSearchEngine     engine;
 
   private EntityManagerService entityManagerService;
@@ -960,6 +962,35 @@ public class ElasticIndexUpgradeTest {
       engine.writeCopies();
     });
     Server server = new Server(connector("wiki-page"));
+
+    server.process();
+    server.process();
+
+    assertEquals(1, engine.count(COPY));
+    server.assertQueueWaits();
+
+    engine.completeCopies();
+    server.process();
+    server.process();
+    engine.completeCopies();
+    server.process();
+
+    assertUpgraded();
+    assertEquals(2, engine.count(COPY));
+  }
+
+  @Test
+  public void anIndexDeletedUnderTheCopyFollowedIsNotRecordedAndIsCreatedAgain() {
+    Server server = new Server(connector("wiki-page"));
+    // The copy runs and its answer is lost: the next processing follows it
+    engine.loseAnswerOnce(COPY_REQUEST);
+    server.process();
+    // Another server deletes the new index once the running copies are listed
+    engine.afterNext(RUNNING_COPIES_REQUEST, () -> {
+      engine.writeCopies();
+      engine.sendDeleteIndexRequest(NEW_INDEX);
+      engine.writeCopies();
+    });
 
     server.process();
     server.process();
