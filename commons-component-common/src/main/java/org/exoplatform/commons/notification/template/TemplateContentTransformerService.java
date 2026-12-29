@@ -22,6 +22,9 @@ import static org.exoplatform.commons.notification.template.TemplateUtils.getExc
 import static org.exoplatform.commons.notification.template.TemplateUtils.getPluginConfig;
 import static org.exoplatform.commons.notification.template.TemplateUtils.loadGroovyElement;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.text.StringEscapeUtils;
 
@@ -33,12 +36,18 @@ import org.exoplatform.commons.notification.NotificationUtils;
 import org.exoplatform.services.cache.CacheService;
 import org.exoplatform.services.cache.ExoCache;
 
+import groovy.text.GStringTemplateEngine;
+import groovy.text.Template;
+import lombok.SneakyThrows;
+
 public class TemplateContentTransformerService {
 
 
   private static final String       SIMPLE_TEMPLATE_KEY = "Simple.%s.%s";
 
   private ExoCache<String, Element> cacheTemplate;
+
+  private final Map<String, Template> includedTemplates = new ConcurrentHashMap<>();
 
   public TemplateContentTransformerService(CacheService cacheService) {
     this.cacheTemplate = cacheService.getCacheInstance("commons.subject");
@@ -53,6 +62,9 @@ public class TemplateContentTransformerService {
    */
   public String processGroovy(TemplateContext ctx) {
     Element groovyElement = loadGroovyElement(ctx.getPluginId(), ctx.getLanguage());
+    if (groovyElement instanceof GroovyElement element) {
+      element.includedTemplates(this::getIncludedTemplate);
+    }
     ElementVisitor visitor = new GroovyElementVisitor();
     return visitor.with(ctx).visit(groovyElement).out();
   }
@@ -79,6 +91,36 @@ public class TemplateContentTransformerService {
       subject = subjectElement.accept(SimpleElementVistior.instance().with(ctx)).out();
       return getExcerptSubject(subject);
     }
+  }
+
+  /**
+   * Gets the compiled template that a notification template includes by its
+   * path. It is loaded and compiled at the first inclusion, then kept by this
+   * service instance for as long as it runs, as the main template of a
+   * notification is kept from its registration: the file is not read again.
+   * Each rendering clones the compiled closure and binds it to its own
+   * context: renderings share the compiled class and its script instance,
+   * which keeps no rendering's values. Two threads that include a path for the
+   * first time may both compile it; one result is kept and both get it. A
+   * template whose file can't be read, or is empty, is not kept: it renders
+   * nothing and the next inclusion reads the file again.
+   *
+   * @param  templatePath the path of the included template
+   * @return              the compiled template, kept or not
+   */
+  @SneakyThrows
+  Template getIncludedTemplate(String templatePath) {
+    Template kept = includedTemplates.get(templatePath);
+    if (kept != null) {
+      return kept;
+    }
+    String text = TemplateUtils.loadGroovyTemplate(templatePath);
+    Template template = new GStringTemplateEngine().createTemplate(text);
+    if (StringUtils.isEmpty(text)) {
+      return template;
+    }
+    Template concurrent = includedTemplates.putIfAbsent(templatePath, template);
+    return concurrent == null ? template : concurrent;
   }
 
   protected String getSubject(TemplateContext ctx) {

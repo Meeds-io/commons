@@ -19,6 +19,7 @@
 package org.exoplatform.commons.notification.template;
 
 import java.io.Writer;
+import java.util.function.Function;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.text.StringEscapeUtils;
@@ -31,6 +32,21 @@ import groovy.text.GStringTemplateEngine;
 import groovy.text.Template;
 
 public class GroovyElement extends SimpleElement {
+
+  private Function<String, Template> includedTemplates;
+
+  /**
+   * Sets where {@link #include(String, TemplateContext)} gets the compiled
+   * template of a path. An element without it loads and compiles the template
+   * at each inclusion.
+   *
+   * @param  includedTemplates gives the compiled template of a template path
+   * @return                   this element
+   */
+  public GroovyElement includedTemplates(Function<String, Template> includedTemplates) {
+    this.includedTemplates = includedTemplates;
+    return this;
+  }
 
   public String appRes(String key) {
     return TemplateUtils.getResourceBundle(key, NotificationUtils.getLocale(getLanguage()), getPluginConfig().getBundlePath());
@@ -52,8 +68,12 @@ public class GroovyElement extends SimpleElement {
   }
 
   public final void include(String templatePath, TemplateContext ctx) throws Exception {
-    String template = TemplateUtils.loadGroovyTemplate(templatePath);
-    Template engine = new GStringTemplateEngine().createTemplate(template);
+    Template engine;
+    if (includedTemplates == null) {
+      engine = new GStringTemplateEngine().createTemplate(TemplateUtils.loadGroovyTemplate(templatePath));
+    } else {
+      engine = includedTemplates.apply(templatePath);
+    }
     Writer writer = (Writer) ctx.get("_writer");
 
     Writable writable = engine.make(ctx);
