@@ -41,6 +41,7 @@ import org.exoplatform.commons.api.settings.SettingService;
 import org.exoplatform.commons.api.settings.SettingValue;
 import org.exoplatform.commons.api.settings.data.Context;
 import org.exoplatform.commons.api.settings.data.Scope;
+import org.exoplatform.commons.cluster.model.Watch;
 import org.exoplatform.commons.utils.PropertyManager;
 import org.exoplatform.container.ExoContainer;
 import org.exoplatform.container.ExoContainerContext;
@@ -72,6 +73,11 @@ import org.exoplatform.services.log.Log;
  * goes to its end, and doesn't take it again: it is to be restarted. A server
  * that can't renew its place for longer than the takeover delay, the database
  * being unreachable, can lose it while an upgrade it started still runs.
+ * <p>
+ * A server whose start of a service failed stops it, frees its place once it has
+ * stopped, and doesn't take it again. A portal that fails to start after the
+ * service did leaves the server holding the place: it is to be stopped or
+ * restarted.
  * <p>
  * The startup thread starts the services, the check thread takes and starts
  * those that another server held, the renewal thread renews the places and
@@ -202,10 +208,7 @@ public class StartableClusterService implements Startable {
     /** Unregister node name , If  System.exit() is called before Thread migration is done.**/
     ExoContainerContext.setCurrentContainer(container);
     Runtime.getRuntime().addShutdownHook(hook);
-    /**Register checker task, only if a service was not started by this node**/
-    if (clusterEnabled && !checkScheduler.isShutdown() && services.containsValue(false) && !checkAllIsDone()) {
-      checkScheduler.scheduleWithFixedDelay(this::checkServices, 0, checkPeriod, TimeUnit.MILLISECONDS);
-    }
+    scheduleChecks();
   }
 
   /**
@@ -224,7 +227,18 @@ public class StartableClusterService implements Startable {
     releaseStoppedServices();
   }
 
-  /***** Internal Methods *****/
+  //***** Internal Methods *****//
+
+  /**
+   * Registers the check task when this server didn't start a service, unless it
+   * is stopping: under the lock that marks the stop, which the shutdown hook can
+   * do at any time
+   */
+  private synchronized void scheduleChecks() {
+    if (clusterEnabled && !stopping && services.containsValue(false) && !checkAllIsDone()) {
+      checkScheduler.scheduleWithFixedDelay(this::checkServices, 0, checkPeriod, TimeUnit.MILLISECONDS);
+    }
+  }
 
   /**
    * Takes and starts the services that this server has not started yet.
@@ -252,8 +266,9 @@ public class StartableClusterService implements Startable {
 
   /**
    * Renews the place of each service held. A service that another server took
-   * is stopped, and its place is not renewed anymore. Once this server is
-   * stopping, the place of a service that has stopped is emptied instead.
+   * is stopped, and its place is not renewed anymore. The place of a service
+   * that this server stopped, at its own stop or after a failed start, is
+   * emptied instead once the service has stopped.
    */
   void renewPlaces() {
     ExoContainerContext.setCurrentContainer(container);
@@ -261,7 +276,7 @@ public class StartableClusterService implements Startable {
     synchronized (this) {
       for (Object key : new ArrayList<>(places.keySet())) {
         try {
-          if (stopping && hasStopped(key)) {
+          if (hasStopped(key)) {
             emptyPlace(key);
           } else if (!inRequest(() -> writePlace(key, last -> placeValue(counter(last) + 1)))) {
             places.remove(key);
@@ -367,11 +382,18 @@ public class StartableClusterService implements Startable {
     }
     LOG.info("Start service {} on node {} mode cluster aware ", key, nodeName);
     services.put(key, true);
+    boolean started = false;
     try {
       service.start();
+      started = true;
     } finally {
       synchronized (this) {
         starting.remove(key);
+      }
+      if (!started) {
+        // Its work isn't done here: once it has stopped, another server takes it
+        stopService(key);
+        releaseStoppedServices();
       }
     }
   }
@@ -555,12 +577,5 @@ public class StartableClusterService implements Startable {
       thread.setDaemon(true);
       return thread;
     });
-  }
-
-  /**
-   * The place of another server: the value it holds, since when this server
-   * reads it there, and when it read it last
-   */
-  private record Watch(String value, long since, long read) {
   }
 }

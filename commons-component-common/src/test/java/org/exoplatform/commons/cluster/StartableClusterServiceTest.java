@@ -18,6 +18,7 @@
  */
 package org.exoplatform.commons.cluster;
 
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
@@ -473,6 +474,44 @@ public class StartableClusterServiceTest extends BaseCommonsTestCase {
     assertEquals("", stored());
     assertTrue(server.renewals.isShutdown());
     assertTrue(server.checks.periods.isEmpty());
+  }
+
+  public void testServiceWhoseStartFailedIsTakenByAnotherServer() {
+    Server failed = new Server("node-a");
+    Server waiting = new Server("node-b");
+    failed.upgrade.onStart = () -> {
+      waiting.cluster.start();
+      throw new StackOverflowError("A synchronous upgrade failed");
+    };
+
+    assertThrows(StackOverflowError.class, failed.cluster::start);
+
+    assertEquals(1, failed.upgrade.stops.get());
+    assertEquals("", stored());
+    waiting.check();
+    assertEquals(1, waiting.upgrade.starts.get());
+    assertTrue(stored().startsWith("node-b|"));
+    failed.renewals.run();
+    assertTrue(stored().startsWith("node-b|"));
+  }
+
+  public void testPlaceOfAServiceWhoseStartFailedIsKeptUntilItHasStopped() {
+    Server failed = new Server("node-a");
+    failed.upgrade.working.set(true);
+    failed.upgrade.onStart = () -> {
+      throw new IllegalStateException("The service can't start");
+    };
+
+    assertThrows(IllegalStateException.class, failed.cluster::start);
+
+    assertEquals(1, failed.upgrade.stops.get());
+    failed.renewals.run();
+    assertTrue(stored().startsWith("node-a|"));
+
+    failed.upgrade.working.set(false);
+    failed.renewals.run();
+
+    assertEquals("", stored());
   }
 
   public void testPlaceIsKeptUntilTheStopOfItsServiceReturns() {

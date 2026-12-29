@@ -45,6 +45,7 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.invocation.InvocationOnMock;
+import org.slf4j.LoggerFactory;
 
 import org.exoplatform.commons.api.settings.SettingService;
 import org.exoplatform.commons.api.settings.SettingValue;
@@ -54,6 +55,11 @@ import org.exoplatform.commons.info.ProductInformations;
 import org.exoplatform.container.PortalContainer;
 import org.exoplatform.container.RootContainer.PortalContainerPostInitTask;
 import org.exoplatform.container.xml.InitParams;
+import org.exoplatform.container.xml.ValueParam;
+
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 public class UpgradeProductServiceStopTest {
 
@@ -129,6 +135,41 @@ public class UpgradeProductServiceStopTest {
     verify(second, never()).shouldProceedToUpgrade(any(), any(), any());
     verify(second, never()).processUpgrade(any(), any());
     verify(productInformations, never()).storeProductInformation(any());
+  }
+
+  /**
+   * On a first run, the running version is stored before the upgrades: the log
+   * says that those not reached aren't run later.
+   */
+  @Test
+  public void saysThatTheUpgradesNotReachedOnAFirstRunAreNotRunLater() {
+    when(productInformations.isFirstRun()).thenReturn(true);
+    ValueParam proceedOnFirstRun = new ValueParam();
+    proceedOnFirstRun.setName("proceedUpgradeWhenFirstRun");
+    proceedOnFirstRun.setValue("true");
+    InitParams params = new InitParams();
+    params.addParam(proceedOnFirstRun);
+    UpgradeProductService firstRun = new UpgradeProductService(portalContainer, productInformations, settings, params);
+    UpgradeProductPlugin first = plugin("first", false);
+    doAnswer(invocation -> {
+      firstRun.stop();
+      return null;
+    }).when(first).processUpgrade(any(), any());
+    firstRun.addUpgradePlugin(first);
+    firstRun.addUpgradePlugin(plugin("second", false));
+    ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    logged.start();
+    Logger logger = (Logger) LoggerFactory.getLogger(UpgradeProductService.class);
+    logger.addAppender(logged);
+
+    try {
+      firstRun.start();
+    } finally {
+      logger.detachAppender(logged);
+    }
+
+    assertTrue(logged.list.stream().anyMatch(event -> event.getFormattedMessage().contains("aren't run later")));
+    assertFalse(logged.list.stream().anyMatch(event -> event.getFormattedMessage().contains("run at a next startup")));
   }
 
   @Test
