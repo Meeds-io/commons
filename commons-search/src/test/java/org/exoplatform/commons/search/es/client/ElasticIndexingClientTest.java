@@ -25,8 +25,10 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.List;
 
 import org.junit.Test;
 
@@ -108,23 +110,32 @@ public class ElasticIndexingClientTest {
 
   @Test
   public void testAPipelineRefusedForGoodIsOnlyLogged() {
-    createPipeline(403, 200);
-    createPipeline(404, 400);
+    assertEquals("Only the question on the pipeline", List.of("GET"), createPipeline(403, 200));
+    assertEquals("The question, then one creation", List.of("GET", "PUT"), createPipeline(404, 400));
   }
 
-  /** Asks to create a pipeline, with the statuses of the question on it and of its creation. */
-  private void createPipeline(int existenceStatus, int creationStatus) {
+  /**
+   * Asks to create a pipeline, with the statuses of the question on it and of
+   * its creation
+   *
+   * @return the methods of the requests sent, in order
+   */
+  private List<String> createPipeline(int existenceStatus, int creationStatus) {
+    List<String> requests = new ArrayList<>();
     new ElasticIndexingClient(new ElasticIndexingAuditTrail()) {
       @Override
       protected ElasticResponse sendHttpGetRequest(String url) {
+        requests.add("GET");
         return new ElasticResponse("{}", existenceStatus);
       }
 
       @Override
       protected ElasticResponse sendHttpPutRequest(String url, String content) {
+        requests.add("PUT");
         return new ElasticResponse("{}", creationStatus);
       }
     }.sendCreateAttachmentPipelineRequest("notes_v2", "attachment", "{}");
+    return requests;
   }
 
   /** A client whose every question gets this answer. */
