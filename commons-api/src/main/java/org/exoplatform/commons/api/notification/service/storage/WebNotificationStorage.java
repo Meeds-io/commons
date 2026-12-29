@@ -48,6 +48,8 @@ public interface WebNotificationStorage {
    * from the storage, before the caching decorator invalidates the counter and,
    * except by {@link #saveAll(List)}, inside its own transaction, so a listener re-reading
    * {@code getNumberOnBadge} straight away may still get the pre-change value.
+   * {@link #saveAll(List)} raises the events of the whole page before any of
+   * their counters is invalidated.
    * Consumers are expected to be asynchronous and to bound their own staleness
    * — the Application Center badge, for instance, re-reads through its REST
    * endpoint and falls back on its cache TTL. Do not rely on this event as a

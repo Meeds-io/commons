@@ -184,7 +184,8 @@ public class WebLifecycle extends AbstractNotificationLifecycle {
    * them, which are logged and left out, from a failure of the step itself,
    * which is thrown so that the channel isn't given the next pages. The step
    * fails as a whole when it fails for three receivers before it succeeds for
-   * one, or when it fails for every receiver of the page.
+   * one, or when it fails for every receiver of the page. What the page saved
+   * stays saved when the sending fails: its receivers find it in their list.
    */
   private static final class PageStep {
 
