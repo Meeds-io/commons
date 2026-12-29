@@ -34,6 +34,7 @@ import org.exoplatform.commons.cluster.StartableClusterAware;
 import org.exoplatform.commons.info.MissingProductInformationException;
 import org.exoplatform.commons.info.ProductInformations;
 import org.exoplatform.commons.utils.PropertyManager;
+import org.exoplatform.commons.version.util.VersionComparator;
 import org.exoplatform.container.ExoContainerContext;
 import org.exoplatform.container.PortalContainer;
 import org.exoplatform.container.RootContainer.PortalContainerPostInitTask;
@@ -178,8 +179,8 @@ public class UpgradeProductService implements StartableClusterAware {
         String previousUpgradePluginVersion =
                                             previousUpgradePluginExecutionContext == null ? null
                                                                                           : previousUpgradePluginExecutionContext.getVersion();
-        // If the specific version is null, get it from GroupId an store it in
-        // SettingService
+        // If the specific version is null, get it from GroupId, to store it in
+        // SettingService when it isn't the running version
         // The retrieval from GroupId will not be done if checkGroupIdVersion
         // == null
         String previousGroupVersion = getPreviousVersionByGroupId(upgradeProductPlugin);
@@ -194,16 +195,16 @@ public class UpgradeProductService implements StartableClusterAware {
         if (upgradeProductPlugin.shouldProceedToUpgrade(currentVersion,
                                                         previousGroupVersion,
                                                         previousUpgradePluginExecutionContext)) {
-          // Store previous version for this specific plugin. This version
-          // will be updated to currentVersion
-          // only if proceedToUpgrade succeeds, else, the plugin will be
-          // executed again.
-          // In case of isExecuteOnlyOnce==true, we shouldn't store any
-          // information for the specific plugin,
-          // else it will not be executed if an error occurs
+          // Record the version the plugin upgrades from, for a plugin that has
+          // no record yet. A successful upgrade replaces it with the running
+          // version. When both are the same, nothing is recorded here: every
+          // later start would take the upgrade as done at that version, though
+          // it failed or never ran.
           if (StringUtils.isBlank(previousUpgradePluginVersion)) {
             previousUpgradePluginExecutionContext = new UpgradePluginExecutionContext(previousGroupVersion, 0);
-            storeUpgradePluginVersion(upgradeProductPlugin, previousUpgradePluginExecutionContext);
+            if (!VersionComparator.isSame(previousGroupVersion, currentVersion)) {
+              storeUpgradePluginVersion(upgradeProductPlugin, previousUpgradePluginExecutionContext);
+            }
           }
 
           // Proceed to upgrade upgrade plugin
@@ -239,9 +240,8 @@ public class UpgradeProductService implements StartableClusterAware {
                    previousVersion,
                    currentVersion);
         }
-      } catch (Exception e) {
-        LOG.error("Error while upgrading plugin with name '" + upgradeProductPlugin.getName()
-            + "'. The upgrade plugin will attempt again next startup.", e);
+      } catch (Exception | LinkageError e) {
+        logUpgradeFailure(upgradeProductPlugin, e);
       }
     }
     try {
@@ -279,12 +279,16 @@ public class UpgradeProductService implements StartableClusterAware {
       upgradePluginExecutionContext.setVersion(currentVersion);
       storeUpgradePluginVersion(upgradeProductPlugin, upgradePluginExecutionContext);
       LOG.info("Upgrade of plugin {} completed.", upgradeProductPlugin.getName());
-    } catch (Exception e) {
-      LOG.error("Error while upgrading plugin with name '" + upgradeProductPlugin.getName()
-              + "'. The upgrade plugin will attempt again next startup.", e);
+    } catch (Exception | LinkageError e) {
+      logUpgradeFailure(upgradeProductPlugin, e);
     } finally {
       upgradeProductPlugin.afterUpgrade();
     }
+  }
+
+  private void logUpgradeFailure(UpgradeProductPlugin upgradeProductPlugin, Throwable e) {
+    LOG.error("Error while upgrading plugin with name '" + upgradeProductPlugin.getName()
+        + "'. The upgrade plugin will attempt again next startup.", e);
   }
 
   private String getCurrentVersion(UpgradeProductPlugin upgradeProductPlugin) {
@@ -367,6 +371,10 @@ public class UpgradeProductService implements StartableClusterAware {
                          currentVersion,
                          previousVersion,
                          previousUpgradePluginExecutionContextFinal);
+      } catch (Exception | LinkageError e) {
+        // beforeUpgrade and afterUpgrade fail out of the upgrade's own catch,
+        // and nothing else would log it on this thread
+        logUpgradeFailure(upgradeProductPlugin, e);
       } finally {
         RequestLifeCycle.end();
       }
