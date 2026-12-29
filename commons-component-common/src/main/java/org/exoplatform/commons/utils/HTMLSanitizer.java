@@ -20,8 +20,10 @@ package org.exoplatform.commons.utils;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -260,6 +262,40 @@ abstract public class HTMLSanitizer {
                                                                                                                                   "inherit"),
                                                                                                                            Map.of());
 
+  /**
+   * The flex and grid layout properties a rich content may carry, so that columns laid out
+   * by an editor or a template are kept. Each keeps the value grammar the library defines
+   * for it (keywords, numbers, lengths, percentages, no URL), and the only functions kept
+   * are <code>repeat()</code> and <code>minmax()</code>: <code>calc()</code>,
+   * <code>fit-content()</code> and <code>var()</code> are dropped. The library's grammar
+   * keeps the <code>fr</code> unit of grid tracks.
+   */
+  private static final List<String>                                           LAYOUT_STYLES               = List.of("flex-direction",
+                                                                                                                    "flex-wrap",
+                                                                                                                    "flex",
+                                                                                                                    "flex-grow",
+                                                                                                                    "flex-shrink",
+                                                                                                                    "flex-basis",
+                                                                                                                    "gap",
+                                                                                                                    "row-gap",
+                                                                                                                    "column-gap",
+                                                                                                                    "justify-content",
+                                                                                                                    "align-items",
+                                                                                                                    "align-self",
+                                                                                                                    "align-content",
+                                                                                                                    "order",
+                                                                                                                    "grid-template-columns",
+                                                                                                                    "grid-template-rows",
+                                                                                                                    "grid-column",
+                                                                                                                    "grid-row");
+
+  private static final Map<String, String>                                    LAYOUT_STYLE_FUNCTIONS      = Map.of("repeat(",
+                                                                                                                   "repeat()",
+                                                                                                                   "minmax(",
+                                                                                                                   "minmax()");
+
+  private static final Map<String, CssSchema.Property>                        LAYOUT_STYLE_PROPERTIES     = layoutStyleProperties();
+
   /** A policy definition that matches the minimal HTML that eXo allows. */
   public static final Function<HtmlStreamEventReceiver, HtmlSanitizer.Policy> POLICY_DEFINITION        = new HtmlPolicyBuilder()
                                                                                                        // Allow
@@ -280,6 +316,7 @@ abstract public class HTMLSanitizer {
                                                                                                                                 .allowStyling(CssSchema.withProperties(CUSTOM_ALLOWED_STYLES))
                                                                                                                                 .allowStyling(CssSchema.withProperties(Map.of("aspect-ratio",
                                                                                                                                                                                  ASPECT_RATIO_PROPERTY)))
+                                                                                                                                .allowStyling(CssSchema.withProperties(LAYOUT_STYLE_PROPERTIES))
                                                                                                                                 .allowAttributes("align")
                                                                                                                                 .matching(ALIGN)
                                                                                                                                 .onElements("p")
@@ -589,6 +626,20 @@ abstract public class HTMLSanitizer {
     // Use the policy defined above to sanitize the HTML.
     HtmlSanitizer.sanitize(html, POLICY_DEFINITION.apply(renderer));
     return sb.toString();
+  }
+
+  private static Map<String, CssSchema.Property> layoutStyleProperties() {
+    List<String> names = new ArrayList<>(LAYOUT_STYLES);
+    names.addAll(LAYOUT_STYLE_FUNCTIONS.values());
+    CssSchema librarySchema = CssSchema.withProperties(names);
+    Map<String, CssSchema.Property> properties = new HashMap<>();
+    names.forEach(name -> {
+      CssSchema.Property property = librarySchema.property(name);
+      Map<String, String> functions = new HashMap<>(property.fnKeys());
+      functions.keySet().retainAll(LAYOUT_STYLE_FUNCTIONS.keySet());
+      properties.put(name, new CssSchema.Property(property.bits(), property.literals(), functions));
+    });
+    return properties;
   }
 
   /**
