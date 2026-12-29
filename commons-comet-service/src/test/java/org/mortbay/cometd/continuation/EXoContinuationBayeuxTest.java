@@ -96,8 +96,7 @@ public class EXoContinuationBayeuxTest {
    * starts with none, so that no token it did not ask for answers for one of its
    * ids, and the ones of before it are put back after it.
    */
-  @Before
-  public void keepTheTokens() throws ReflectiveOperationException {
+  private void keepTheTokens() throws ReflectiveOperationException {
     Map<String, UserToken> tokens = userTokens();
     tokensBefore = new HashMap<>(tokens);
     tokens.clear();
@@ -111,7 +110,8 @@ public class EXoContinuationBayeuxTest {
   }
 
   @Before
-  public void setUp() {
+  public void setUp() throws ReflectiveOperationException {
+    keepTheTokens();
     container = mock(ExoContainer.class);
     OrganizationService organizationService = mock(OrganizationService.class);
     userHandler = mock(UserHandler.class);
@@ -771,25 +771,28 @@ public class EXoContinuationBayeuxTest {
   }
 
   /**
-   * The token of an ending session is used before the session leaves the map:
-   * a release that runs while it ends leaves the token.
+   * The token of an ending session is marked used before the session leaves the
+   * map, so that no release sees it with neither a session nor a recent use.
    */
   @Test
-  public void testTheTokenOfAnEndingSessionIsNotReleased() {
+  public void testTheTokenOfAnEndingSessionIsNotReleased() throws Exception {
     EXoContinuationBayeux bayeux = timedBayeux();
     String token = bayeux.getUserToken("leaving-guest");
     ServerSession session = session();
     assertTrue(policy(bayeux).canHandshake(bayeux, session, tokenMessage("leaving-guest", token)));
     time.addAndGet(TimeUnit.HOURS.toMillis(25));
-    // Another guest's token is made while the ending session's id is read
-    when(session.getAttribute(EXoContinuationBayeux.HANDSHAKE_ATTRIBUTE)).thenAnswer(invocation -> {
-      lookForIdleTokens(bayeux);
-      return "leaving-guest";
+    // The token as it is when the removal reads the session's id to take it off
+    // the map
+    String sessionId = session.getId();
+    AtomicLong lastUsed = new AtomicLong();
+    when(session.getId()).thenAnswer(invocation -> {
+      lastUsed.set(userTokens().get("leaving-guest").lastUsed());
+      return sessionId;
     });
 
     policy(bayeux).removed(session, null, false);
 
-    assertTrue(isTokenOf(bayeux, "leaving-guest", token));
+    assertEquals(time.get(), lastUsed.get());
   }
 
   @Test
