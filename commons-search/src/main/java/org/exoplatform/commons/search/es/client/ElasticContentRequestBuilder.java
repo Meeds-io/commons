@@ -127,8 +127,10 @@ public class ElasticContentRequestBuilder {
   /**
    *
    * Get an ES create document content to insert in a bulk request
+   * We use the index api: a document the index already holds is replaced, when
+   * the create api refuses it
    * For instance:
-   * { "create" : { "_index" : "blog", "_type" : "post", "_id" : "blog_post_1" } }
+   * { "index" : { "_index" : "blog", "_type" : "post", "_id" : "blog_post_1" } }
    * { "field1" : "value3" }
    *
    * @return JSON containing a create document request
@@ -145,7 +147,7 @@ public class ElasticContentRequestBuilder {
     }
 
     JSONObject createRequest = new JSONObject();
-    createRequest.put("create", ElasticInformation);
+    createRequest.put("index", ElasticInformation);
 
     String request = createRequest.toJSONString() + "\n" + document.toJSON() + "\n";
 
@@ -182,9 +184,9 @@ public class ElasticContentRequestBuilder {
   /**
    *
    * Get an ES update document content to insert in a bulk request
-   * We use the create api to reindex the full document (and not partially)
+   * We use the index api to reindex the full document (and not partially)
    * For instance:
-   * { "create" : { "_index" : "blog", "_type" : "post", "_id" : "blog_post_1" } }
+   * { "index" : { "_index" : "blog", "_type" : "post", "_id" : "blog_post_1" } }
    * { "field1" : "value3" }
    *
    * @return JSON containing an update document request
