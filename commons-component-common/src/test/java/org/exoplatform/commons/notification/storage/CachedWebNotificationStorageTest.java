@@ -373,9 +373,12 @@ public class CachedWebNotificationStorageTest extends BaseNotificationTestCase {
     cachedStorage.save(info);
     assertEquals(1, cachedStorage.getNumberOnBadge(userId));
     assertNotNull(cachedStorage.get(info.getId()));
+    assertEquals(1, cachedStorage.get(new WebNotificationFilter(userId, false), 0, 10).size());
+    assertTrue(exoWebNotificationsCache.getCacheSize() > 0);
 
     assertTrue(cachedStorage.remove(30));
 
+    assertEquals(0, exoWebNotificationsCache.getCacheSize());
     assertEquals(0, cachedStorage.getNumberOnBadge(userId));
     assertNull(cachedStorage.get(info.getId()));
   }

@@ -211,6 +211,7 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
         webNotificationCache.clearCache();
         webNotificationCountCache.clearCache();
         webNotificationCountByPluginCache.clearCache();
+        webNotificationsCache.clearCache();
       }
     }
   }
