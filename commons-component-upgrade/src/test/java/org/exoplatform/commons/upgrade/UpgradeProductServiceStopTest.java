@@ -139,10 +139,10 @@ public class UpgradeProductServiceStopTest {
 
   /**
    * On a first run, the running version is stored before the upgrades: the log
-   * says that those not reached aren't run later.
+   * says that those not reached may not be run later.
    */
   @Test
-  public void saysThatTheUpgradesNotReachedOnAFirstRunAreNotRunLater() {
+  public void saysThatTheUpgradesNotReachedOnAFirstRunMayNotBeRunLater() {
     when(productInformations.isFirstRun()).thenReturn(true);
     ValueParam proceedOnFirstRun = new ValueParam();
     proceedOnFirstRun.setName("proceedUpgradeWhenFirstRun");
@@ -168,7 +168,7 @@ public class UpgradeProductServiceStopTest {
       logger.detachAppender(logged);
     }
 
-    assertTrue(logged.list.stream().anyMatch(event -> event.getFormattedMessage().contains("aren't run later")));
+    assertTrue(logged.list.stream().anyMatch(event -> event.getFormattedMessage().contains("may not be run later")));
     assertFalse(logged.list.stream().anyMatch(event -> event.getFormattedMessage().contains("run at a next startup")));
   }
 

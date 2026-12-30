@@ -259,8 +259,7 @@ public class UpgradeProductService implements StartableClusterAware {
     if (stopped) {
       if (productInformations.isFirstRun()) {
         // The running version is stored already: a later start reads it as the former one
-        LOG.warn("The upgrade service is stopped on a first run: the upgrade plugins not reached,"
-            + " whose target version isn't above the running one, aren't run later");
+        LOG.warn("The upgrade service is stopped on a first run: the upgrade plugins not reached may not be run later");
       } else {
         LOG.warn("The upgrade service is stopped: the upgrade plugins left are run at a next startup,"
             + " and the product information isn't stored");
