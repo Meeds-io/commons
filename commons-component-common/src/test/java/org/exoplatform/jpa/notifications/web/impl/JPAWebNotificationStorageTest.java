@@ -44,6 +44,8 @@ import org.exoplatform.services.security.Identity;
 
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_BADGE_UPDATED_EVENT;
 import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_DELETED_EVENT;
+import static org.exoplatform.commons.api.notification.service.storage.WebNotificationStorage.NOTIFICATION_WEB_SAVED_EVENT;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -64,6 +66,11 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
   private static final List<String>  DELETED_NOTIFICATION_IDS = new ArrayList<>();
 
   private static boolean             deletedListenerRegistered;
+
+  /** The events of the saved notifications, shared by the single listener */
+  private static final List<String>  SAVE_ANNOUNCEMENTS = new ArrayList<>();
+
+  private static boolean             saveListenerRegistered;
 
   private JPAWebNotificationStorage webNotificationStorage;
 
@@ -274,6 +281,118 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
     // success get
     assertEquals(1, webNotificationStorage.get(referenceFilter, 0, 10).size());
     assertEquals(info.getId(), gotList.get(0).getId());
+  }
+
+  public void testSaveAllWritesAPageInOneTransactionAndAnnouncesItOnceCommitted() {
+    List<NotificationInfo> notifications = List.of(makeWebNotificationInfo("page-john"),
+                                                   makeWebNotificationInfo("page-mary"),
+                                                   makeWebNotificationInfo("page-demo"));
+    List<String> announcements = listenToSaves();
+    Statistics statistics = hibernateStatistics();
+    statistics.clear();
+    try {
+      webNotificationStorage.saveAll(notifications);
+
+      assertEquals(1, statistics.getTransactionCount());
+    } finally {
+      statistics.setStatisticsEnabled(false);
+    }
+    List<String> expected = new ArrayList<>();
+    for (NotificationInfo notification : notifications) {
+      expected.add(NOTIFICATION_WEB_SAVED_EVENT + " " + notification.getId() + " true false");
+      expected.add(NOTIFICATION_WEB_BADGE_UPDATED_EVENT + " " + notification.getTo() + " null false");
+    }
+    assertEquals(expected, announcements);
+  }
+
+  public void testSaveAllWritesTheSameRowsAsSave() {
+    NotificationInfo saved = makeWebNotificationInfo("page-john");
+    webNotificationStorage.save(saved);
+    NotificationInfo savedInAPage = makeWebNotificationInfo("page-john");
+    webNotificationStorage.saveAll(List.of(savedInAPage));
+    EntityManagerHolder.get().clear();
+
+    assertEquals(describe(webNotificationStorage.get(saved.getId())),
+                 describe(webNotificationStorage.get(savedInAPage.getId())));
+  }
+
+  public void testSaveAllKeepsAnUpdateAnUpdate() {
+    NotificationInfo notification = makeWebNotificationInfo("page-john");
+    webNotificationStorage.save(notification);
+    EntityManagerHolder.get().clear();
+    NotificationInfo update = makeWebNotificationInfo("page-john");
+    update.setId(notification.getId());
+    update.setUpdate(true);
+    update.setTitle("new title");
+    List<String> announcements = listenToSaves();
+
+    webNotificationStorage.saveAll(List.of(update, makeWebNotificationInfo("page-mary")));
+
+    assertEquals(notification.getId(), update.getId());
+    assertTrue(announcements.contains(NOTIFICATION_WEB_SAVED_EVENT + " " + notification.getId() + " false false"));
+    EntityManagerHolder.get().clear();
+    assertEquals(1, webNotificationStorage.get(new WebNotificationFilter("page-john"), 0, 10).size());
+    assertEquals("new title", webNotificationStorage.get(notification.getId()).getTitle());
+  }
+
+  public void testSaveAllWritesNothingWhenANotificationFails() {
+    NotificationInfo first = makeWebNotificationInfo("page-john");
+    String givenId = first.getId();
+    NotificationInfo failing = makeWebNotificationInfo("page-mary");
+    failing.setId("not-a-number");
+    List<String> announcements = listenToSaves();
+
+    assertThrows(NumberFormatException.class,
+                 () -> webNotificationStorage.saveAll(List.of(first, failing, makeWebNotificationInfo("page-demo"))));
+
+    assertTrue(announcements.isEmpty());
+    assertEquals(givenId, first.getId());
+    assertTrue(webNotificationStorage.get(new WebNotificationFilter("page-john"), 0, 10).isEmpty());
+
+    webNotificationStorage.saveAll(List.of(first));
+    assertEquals(1, webNotificationStorage.get(new WebNotificationFilter("page-john"), 0, 10).size());
+  }
+
+  /**
+   * Collects the events of the saved notifications, each with whether a
+   * transaction was active when it was raised
+   */
+  private List<String> listenToSaves() {
+    if (!saveListenerRegistered) {
+      Listener<String, Object> listener = new Listener<String, Object>() {
+        @Override
+        public void onEvent(Event<String, Object> event) throws Exception {
+          SAVE_ANNOUNCEMENTS.add(event.getEventName() + " " + event.getSource() + " " + event.getData() + " "
+              + EntityManagerHolder.get().getTransaction().isActive());
+        }
+      };
+      ListenerService listenerService = getService(ListenerService.class);
+      listenerService.addListener(NOTIFICATION_WEB_SAVED_EVENT, listener);
+      listenerService.addListener(NOTIFICATION_WEB_BADGE_UPDATED_EVENT, listener);
+      saveListenerRegistered = true;
+    }
+    SAVE_ANNOUNCEMENTS.clear();
+    return SAVE_ANNOUNCEMENTS;
+  }
+
+  private Statistics hibernateStatistics() {
+    Statistics statistics = getService(EntityManagerService.class).getEntityManagerFactory()
+                                                                  .unwrap(SessionFactory.class)
+                                                                  .getStatistics();
+    statistics.setStatisticsEnabled(true);
+    return statistics;
+  }
+
+  private String describe(NotificationInfo notification) {
+    return String.join("|",
+                       notification.getTo(),
+                       notification.getTitle(),
+                       notification.getFrom(),
+                       notification.getKey().getId(),
+                       new TreeMap<>(notification.getOwnerParameter()).toString(),
+                       String.valueOf(notification.isRead()),
+                       String.valueOf(notification.isOnPopOver()),
+                       String.valueOf(notification.isResetOnBadge()));
   }
 
   /**

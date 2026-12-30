@@ -18,6 +18,9 @@
  */
 package org.exoplatform.commons.api.notification.lifecycle;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import org.exoplatform.commons.api.notification.NotificationContext;
 import org.exoplatform.commons.api.notification.model.NotificationInfo;
 import org.exoplatform.commons.api.notification.model.UserSetting;
@@ -41,6 +44,7 @@ public final class DefaultLifecycle extends AbstractNotificationLifecycle {
     UserSettingService userService = ExoContainerContext.getService(UserSettingService.class);
     PluginSettingService pluginSettingService = ExoContainerContext.getService(PluginSettingService.class);
     PluginConfig pluginConfig = pluginSettingService.getPluginConfig(pluginId);
+    List<String> receivers = new ArrayList<>(userIds.length);
     for (String userId : userIds) {
       UserSetting userSetting = userService.get(userId);
       if (userSetting == null
@@ -50,8 +54,9 @@ public final class DefaultLifecycle extends AbstractNotificationLifecycle {
           || (userSetting.isSpaceMuted(notification.getSpaceId()) && pluginConfig.isMutable())) {
         continue;
       }
-      process(ctx.setNotificationInfo(notification.clone(true).setTo(userId)), userId);
+      receivers.add(userId);
     }
+    getChannel().dispatch(ctx, receivers);
   }
 
   @Override

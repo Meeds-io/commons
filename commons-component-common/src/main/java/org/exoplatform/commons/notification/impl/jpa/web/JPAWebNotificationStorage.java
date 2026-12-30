@@ -81,6 +81,34 @@ public class JPAWebNotificationStorage implements WebNotificationStorage {
     save(notification, false);
   }
 
+  /**
+   * {@inheritDoc}
+   * <p>
+   * The notifications are written in one transaction, all or none, and the
+   * events of each are raised once it is committed, in the order of the list.
+   * On a thread that is already in a transaction, they are raised before its
+   * commit, as {@link #save(NotificationInfo)} raises them, and a failure marks
+   * that transaction rollback-only. After a failure, the notifications keep the
+   * ids they were given with.
+   */
+  @Override
+  public void saveAll(List<NotificationInfo> notifications) {
+    List<String> givenIds = notifications.stream().map(NotificationInfo::getId).toList();
+    List<Boolean> created;
+    try {
+      created = writeAll(notifications);
+    } catch (RuntimeException e) {
+      // A new id would name a row that isn't there
+      for (int i = 0; i < givenIds.size(); i++) {
+        notifications.get(i).setId(givenIds.get(i));
+      }
+      throw e;
+    }
+    for (int i = 0; i < created.size(); i++) {
+      announceSaved(notifications.get(i), created.get(i));
+    }
+  }
+
   @Override
   @ExoTransactional
   public List<NotificationInfo> get(WebNotificationFilter filter, int offset, int limit) {
@@ -330,13 +358,29 @@ public class JPAWebNotificationStorage implements WebNotificationStorage {
     }
   }
 
+  private void save(NotificationInfo notification, boolean moveTop) {
+    announceSaved(notification, write(notification, moveTop));
+  }
+
   /**
-   * Creates the notification message to the specified user.
+   * Writes notifications in one transaction, all or none.
+   *
+   * @return for each notification, whether it is a new one
+   */
+  @ContainerTransactional(atomic = true)
+  private List<Boolean> writeAll(List<NotificationInfo> notifications) {
+    return notifications.stream().map(notification -> write(notification, notification.isUpdate())).toList();
+  }
+
+  /**
+   * Creates the notification message to the specified user, without announcing
+   * it.
    *
    * @param notification The notification to save
    * @param moveTop The status to update count on Popover or not
+   * @return true when it is a new notification
    */
-  private void save(NotificationInfo notification, boolean moveTop) {
+  private boolean write(NotificationInfo notification, boolean moveTop) {
     WebUsersEntity webUsersEntity = null;
     if (notification.getId() != null && !notification.getId().startsWith(NotificationInfo.PREFIX_ID)) {
       webUsersEntity = webUsersDAO.find(Long.parseLong(notification.getId()));
@@ -401,10 +445,14 @@ public class JPAWebNotificationStorage implements WebNotificationStorage {
     } else {
       webUsersDAO.update(webUsersEntity);
     }
+    return isNew;
+  }
+
+  private void announceSaved(NotificationInfo notification, boolean isNew) {
     listenerService.broadcast(NOTIFICATION_WEB_SAVED_EVENT, notification.getId(), isNew);
-    // Reached by both save(NotificationInfo) and update(NotificationInfo,
-    // boolean), which funnel here — so the badge event is raised once, not twice
-    broadcastBadgeUpdated(webUsersEntity.getReceiver());
+    // save, update and saveAll all announce here: the badge event is raised once
+    // for each notification
+    broadcastBadgeUpdated(notification.getTo());
   }
 
   /**

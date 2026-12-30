@@ -18,6 +18,8 @@
  */
 package org.exoplatform.commons.api.notification.channel;
 
+import java.util.List;
+
 import org.apache.commons.lang3.StringUtils;
 
 import org.exoplatform.commons.api.notification.NotificationContext;
@@ -93,6 +95,20 @@ public abstract class AbstractChannel extends BaseComponentPlugin {
    */
   public abstract void dispatch(NotificationContext ctx, String userId);
   
+  /**
+   * Process the notification information for several users: one by one, each with
+   * its own copy of the notification, unless a channel handles a list at once.
+   *
+   * @param ctx The NotificationContext holding the notification
+   * @param userIds the users who receive the message
+   */
+  public void dispatch(NotificationContext ctx, List<String> userIds) {
+    NotificationInfo notification = ctx.getNotificationInfo();
+    for (String userId : userIds) {
+      dispatch(ctx.setNotificationInfo(notification.clone(true).setTo(userId)), userId);
+    }
+  }
+
   /**
    * Process the notification info
    * @param notifInfo the notification information
