@@ -249,6 +249,8 @@ public class CachedWebNotificationStorageTest extends BaseNotificationTestCase {
     NotificationInfo notification = makeWebNotificationInfo("page-update");
     cachedStorage.save(notification);
     NotificationInfo update = cachedStorage.get(notification.getId());
+    // The first read caches it without the stamp of its user, this one under it
+    cachedStorage.get(notification.getId());
     update.setTitle("The updated title");
     update.setUpdate(true);
     restartTransaction();
