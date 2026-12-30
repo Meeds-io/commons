@@ -437,6 +437,9 @@ public class JPAWebNotificationStorage implements WebNotificationStorage {
 
   private void announceSaved(NotificationInfo notification, boolean isNew) {
     listenerService.broadcast(NOTIFICATION_WEB_SAVED_EVENT, notification.getId(), isNew);
+    if (isNew) {
+      listenerService.broadcast(NOTIFICATION_WEB_CREATED_EVENT, notification.getId(), notification.getTo());
+    }
     // save, update and saveAll all announce here: the badge event is raised once
     // for each notification
     broadcastBadgeUpdated(notification.getTo());

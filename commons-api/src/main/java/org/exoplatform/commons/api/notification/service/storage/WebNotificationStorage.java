@@ -28,6 +28,15 @@ public interface WebNotificationStorage {
 
   static final String      NOTIFICATION_WEB_SAVED_EVENT    = "notification.web.saved";
 
+  /**
+   * Raised for a new web notification only, after
+   * {@link #NOTIFICATION_WEB_SAVED_EVENT}. The source is the notification id and
+   * the data is the username of its recipient, so a listener that serves only
+   * some users can tell them apart without reading the notification. It can be
+   * raised before the notification is committed.
+   */
+  static final String      NOTIFICATION_WEB_CREATED_EVENT  = "notification.web.created";
+
   static final String      NOTIFICATION_WEB_DELETED_EVENT  = "notification.web.deleted";
 
   static final String      NOTIFICATION_WEB_READ_EVENT     = "notification.web.read";
