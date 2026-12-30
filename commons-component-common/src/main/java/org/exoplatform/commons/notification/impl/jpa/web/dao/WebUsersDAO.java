@@ -62,6 +62,12 @@ public class WebUsersDAO extends GenericDAOJPAImpl<WebUsersEntity, Long> {
 
   private static final String  PLUGIN_IDS_PARAM          = "pluginIds";
 
+  private static final String  LAST_ID_PARAM             = "lastId";
+
+  private static final String  IDS_PARAM                 = "ids";
+
+  private static final String  NOTIFICATION_IDS_PARAM    = "notificationIds";
+
   private Map<String, Boolean> filterNamedQueries        = new HashMap<>();
 
   @ExoTransactional
@@ -161,32 +167,36 @@ public class WebUsersDAO extends GenericDAOJPAImpl<WebUsersEntity, Long> {
                       .executeUpdate();
   }
 
-  @ExoTransactional
-  public List<WebUsersEntity> findWebNotifsByLastUpdatedDate(Calendar date) {
-    return findWebNotifsByLastUpdatedDate(date, 0, 0);
+  /**
+   * @return id, receiver, reset number on badge and notification id of the rows
+   *         last updated before the date whose id is above lastId, in id order,
+   *         without loading any entity
+   */
+  public List<Tuple> findWebNotifsToPurge(Calendar date, long lastId, int limit) {
+    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.findWebNotifsToPurge", Tuple.class)
+                             .setParameter(DATE_PARAM, date)
+                             .setParameter(LAST_ID_PARAM, lastId)
+                             .setMaxResults(limit)
+                             .getResultList();
   }
 
-  @ExoTransactional
-  public List<WebUsersEntity> findWebNotifsByLastUpdatedDate(Calendar date, int offset, int limit) {
-    TypedQuery<WebUsersEntity> entities =
-                                        getEntityManager().createNamedQuery("NotificationsWebUsersEntity.findWebNotifsByLastUpdatedDate",
-                                                                            WebUsersEntity.class)
-                                                          .setParameter(DATE_PARAM, date);
-    if (offset > 0) {
-      entities.setFirstResult(offset);
-    }
-    if (limit > 0) {
-      entities.setMaxResults(limit);
-    }
-    return entities.getResultList();
+  /**
+   * @return the given notification ids that a row of a user still names
+   */
+  public List<Long> findNamedNotificationIds(List<Long> notificationIds) {
+    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.findNamedNotificationIds", Long.class)
+                             .setParameter(NOTIFICATION_IDS_PARAM, notificationIds)
+                             .getResultList();
   }
 
-  @ExoTransactional
-  public int countWebNotifsByLastUpdatedDate(Calendar date) {
-    TypedQuery<Long> query = getEntityManager().createNamedQuery("NotificationsWebUsersEntity.countWebNotifsByLastUpdatedDate",
-                                                                 Long.class)
-                                               .setParameter(DATE_PARAM, date);
-    return query.getSingleResult().intValue();
+  /**
+   * Runs in the caller's transaction
+   */
+  public int deleteByIds(List<Long> ids, Calendar date) {
+    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.deleteByIds")
+                             .setParameter(IDS_PARAM, ids)
+                             .setParameter(DATE_PARAM, date)
+                             .executeUpdate();
   }
 
   @ExoTransactional

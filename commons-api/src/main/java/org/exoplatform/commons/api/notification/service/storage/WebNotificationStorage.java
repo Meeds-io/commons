@@ -198,10 +198,14 @@ public interface WebNotificationStorage {
   void resetNumberOnBadge(List<String> plugins, String username);
 
   /**
-   * Remove the NotificationInfo live after X days
+   * Removes the web notifications of users last updated more than the given
+   * number of seconds ago, with the notifications that no remaining user's row
+   * names. A failure stops the removal, the rows already removed staying
+   * removed.
    * 
-   * @param seconds
-   * @return Returns TRUE if removing successfully Otherwise FALSE
+   * @param seconds age in seconds above which a user's notification is removed
+   * @return true when at least one user's notification was removed, a removal
+   *         stopped by a failure included
    * @LevelAPI Platform
    * @since PLF 4.2
    */

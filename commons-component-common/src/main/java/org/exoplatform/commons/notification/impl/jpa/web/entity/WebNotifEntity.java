@@ -29,11 +29,14 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
 import jakarta.persistence.Id;
+import jakarta.persistence.NamedQuery;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.Table;
 
 @Entity(name = "NotificationsWebNotifEntity")
 @Table(name = "NTF_WEB_NOTIFS")
+@NamedQuery(name = "NotificationsWebNotifEntity.deleteByIds",
+    query = "DELETE FROM NotificationsWebNotifEntity w WHERE w.id IN (:ids) ")
 public class WebNotifEntity {
   @Id
   @Column(name = "WEB_NOTIF_ID")

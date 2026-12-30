@@ -362,6 +362,27 @@ public class CachedWebNotificationStorageTest extends BaseNotificationTestCase {
     assertEquals(1, num);
   }
 
+  /**
+   * The lifetime cleanup reports that it deleted something, so the caches are
+   * emptied: nothing it deleted is served from them.
+   */
+  public void testRemoveByLifetimeClearsTheCaches() {
+    String userId = "demo8";
+    userIds.add(userId);
+    NotificationInfo info = makeWebNotificationInfo(userId).setLastModifiedDate(System.currentTimeMillis() - 60000);
+    cachedStorage.save(info);
+    assertEquals(1, cachedStorage.getNumberOnBadge(userId));
+    assertNotNull(cachedStorage.get(info.getId()));
+    assertEquals(1, cachedStorage.get(new WebNotificationFilter(userId, false), 0, 10).size());
+    assertTrue(exoWebNotificationsCache.getCacheSize() > 0);
+
+    assertTrue(cachedStorage.remove(30));
+
+    assertEquals(0, exoWebNotificationsCache.getCacheSize());
+    assertEquals(0, cachedStorage.getNumberOnBadge(userId));
+    assertNull(cachedStorage.get(info.getId()));
+  }
+
   public void testRemoveByJob() throws Exception {
     // Create data for old notifications 
     /* Example:

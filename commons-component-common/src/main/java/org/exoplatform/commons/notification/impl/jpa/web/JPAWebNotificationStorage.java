@@ -24,6 +24,9 @@ import java.util.stream.Collectors;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
+import io.meeds.common.ContainerTransactional;
+import jakarta.persistence.Tuple;
+
 import org.exoplatform.commons.api.notification.NotificationMessageUtils;
 import org.exoplatform.commons.api.notification.model.NotificationInfo;
 import org.exoplatform.commons.api.notification.model.PluginKey;
@@ -44,7 +47,11 @@ import org.exoplatform.services.log.Log;
 
 public class JPAWebNotificationStorage implements WebNotificationStorage {
 
-  private static final Log         LOG = ExoLogger.getLogger(JPAWebNotificationStorage.class);
+  private static final Log         LOG              = ExoLogger.getLogger(JPAWebNotificationStorage.class);
+
+  private static final int         PURGE_BATCH_SIZE = 500;
+
+  private static final int         PURGE_LOG_GROUPS = 10;
 
   private final UserSettingService userSettingService;
 
@@ -114,46 +121,52 @@ public class JPAWebNotificationStorage implements WebNotificationStorage {
   }
 
   @Override
-  @ExoTransactional
+  @ContainerTransactional
   public boolean remove(long seconds) {
     Calendar cal = Calendar.getInstance();
-    long delayTime = System.currentTimeMillis() - (seconds * 1000);
-    cal.setTimeInMillis(delayTime);
-    int webUserNotisCount = webUsersDAO.countWebNotifsByLastUpdatedDate(cal);
-    int processedNotifs = 0;
-    int batch = 100;
-    List<WebNotifEntity> notifEntities = new ArrayList<>();
-    while (webUserNotisCount > processedNotifs) {
-      List<WebUsersEntity> webUserNotifs = webUsersDAO.findWebNotifsByLastUpdatedDate(cal, -1, batch);
-      Set<String> receivers = new HashSet<>();
-      for (WebUsersEntity webUsersEntity : webUserNotifs) {
-        WebNotifEntity notification = webUsersEntity.getNotification();
-        if (!notifEntities.contains(notification)) {
-          notifEntities.add(notification);
+    cal.setTimeInMillis(System.currentTimeMillis() - (seconds * 1000));
+    Set<String> badgeReceivers = new LinkedHashSet<>();
+    int deletedCount = 0;
+    int groups = 0;
+    long lastId = 0;
+    try {
+      List<Tuple> rows;
+      do {
+        rows = webUsersDAO.findWebNotifsToPurge(cal, lastId, PURGE_BATCH_SIZE);
+        if (rows.isEmpty()) {
+          break;
         }
-        webUsersDAO.delete(webUsersEntity);
-        processedNotifs++;
-        receivers.add(webUsersEntity.getReceiver());
-        listenerService.broadcast(NOTIFICATION_WEB_DELETED_EVENT, String.valueOf(notification.getId()), null);
-      }
-      // This is the overload the cleanup job calls, and a deleted row that was
-      // still counted changes its receiver's badge. Broadcast once per receiver
-      // per batch rather than once per deleted notification.
-      receivers.forEach(this::broadcastBadgeUpdated);
-      if (!notifEntities.isEmpty() && (notifEntities.size() >= 100 || webUserNotisCount == processedNotifs)) {
-        for (WebNotifEntity webNotifEntity : notifEntities) {
-          try {
-            webNotifDAO.delete(webNotifDAO.find(webNotifEntity.getId()));
-          } catch (jakarta.persistence.RollbackException rollbackException) {
-            LOG.warn("Could not deleting the notification {}, proceeding to delete the following one", webNotifEntity.getId());
+        // The next group starts after this one, so that no group reads again
+        // the rows already read
+        lastId = rows.get(rows.size() - 1).get(0, Long.class);
+        int deletedRows = deleteWebNotifications(rows, cal);
+        // Releases the persistence context, the group being committed
+        RequestLifeCycle.restartTransaction();
+        if (deletedRows > 0) {
+          deletedCount += deletedRows;
+          for (Tuple row : rows) {
+            listenerService.broadcast(NOTIFICATION_WEB_DELETED_EVENT, String.valueOf(row.get(3, Long.class)), null);
+            if (Boolean.FALSE.equals(row.get(2, Boolean.class))) {
+              badgeReceivers.add(row.get(1, String.class));
+            }
           }
         }
-        RequestLifeCycle.restartTransaction();
-        notifEntities = new ArrayList<>();
-        LOG.info("Deleted {} / {} web notifications of users", processedNotifs, webUserNotisCount);
-      }
+        if (++groups % PURGE_LOG_GROUPS == 0) {
+          LOG.info("Deleted {} web notifications of users so far", deletedCount);
+        }
+      } while (rows.size() == PURGE_BATCH_SIZE);
+    } catch (Exception e) {
+      LOG.error("Error while deleting old web notifications of users, {} deleted before the error."
+          + " The next run starts again from the oldest ones.",
+                deletedCount,
+                e);
+    } finally {
+      // Once per receiver for the whole run, a failure included: the groups
+      // committed before it have changed their counters
+      badgeReceivers.forEach(this::broadcastBadgeUpdated);
     }
-    return false;
+    LOG.info("Deleted {} web notifications of users", deletedCount);
+    return deletedCount > 0;
   }
 
   @Override
@@ -449,6 +462,29 @@ public class JPAWebNotificationStorage implements WebNotificationStorage {
         }
       }
     }
+  }
+
+  /**
+   * Deletes the given rows of users still older than the date, then the
+   * parameters and the notifications that no remaining row names, in one
+   * transaction rolled back on failure
+   *
+   * @param rows id, receiver, reset number on badge and notification id of the
+   *          rows of users to delete
+   * @param date a row updated on or after it since it was read is kept
+   * @return number of rows of users deleted
+   */
+  @ContainerTransactional(atomic = true)
+  private int deleteWebNotifications(List<Tuple> rows, Calendar date) {
+    int deletedRows = webUsersDAO.deleteByIds(rows.stream().map(row -> row.get(0, Long.class)).toList(), date);
+    List<Long> notificationIds = rows.stream().map(row -> row.get(3, Long.class)).distinct().toList();
+    Set<Long> namedIds = new HashSet<>(webUsersDAO.findNamedNotificationIds(notificationIds));
+    List<Long> orphanIds = notificationIds.stream().filter(id -> !namedIds.contains(id)).toList();
+    if (!orphanIds.isEmpty()) {
+      webParamsDAO.deleteByNotificationIds(orphanIds);
+      webNotifDAO.deleteByIds(orphanIds);
+    }
+    return deletedRows;
   }
 
   private long parseNotificationId(String notificationId) {

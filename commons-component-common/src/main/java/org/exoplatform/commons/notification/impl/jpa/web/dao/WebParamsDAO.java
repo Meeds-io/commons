@@ -18,8 +18,20 @@
  */
 package org.exoplatform.commons.notification.impl.jpa.web.dao;
 
+import java.util.List;
+
 import org.exoplatform.commons.notification.impl.jpa.web.entity.WebParamsEntity;
 import org.exoplatform.commons.persistence.impl.GenericDAOJPAImpl;
 
 public class WebParamsDAO extends GenericDAOJPAImpl<WebParamsEntity, Long> {
+
+  /**
+   * Deletes the parameters of the notifications, in the caller's transaction,
+   * without loading them
+   */
+  public int deleteByNotificationIds(List<Long> notificationIds) {
+    return getEntityManager().createNamedQuery("NotificationsWebParamsEntity.deleteByNotificationIds")
+                             .setParameter("notificationIds", notificationIds)
+                             .executeUpdate();
+  }
 }
