@@ -22,6 +22,7 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
@@ -104,6 +105,23 @@ public class CachedWebNotificationStorage implements WebNotificationStorage {
       storage.save(notification);
     }
     updateCacheByUser(notification.getTo());
+  }
+
+  @Override
+  public void saveAll(List<NotificationInfo> notifications) {
+    if (notifications.isEmpty()) {
+      return;
+    }
+    try {
+      storage.saveAll(notifications);
+    } finally {
+      // A storage that writes them one by one may have written some before it failed
+      notifications.stream()
+                   .map(NotificationInfo::getTo)
+                   .filter(Objects::nonNull)
+                   .distinct()
+                   .forEach(this::updateCacheByUser);
+    }
   }
 
   @Override

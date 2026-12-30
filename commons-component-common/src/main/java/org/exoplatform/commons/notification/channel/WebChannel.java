@@ -36,6 +36,7 @@ import org.exoplatform.commons.notification.net.WebNotificationSender;
 import org.exoplatform.commons.utils.CommonsUtils;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
+import org.exoplatform.ws.frameworks.cometd.ContinuationService;
 
 public class WebChannel extends AbstractChannel {
     public final static String ID = "WEB_CHANNEL";
@@ -77,12 +78,14 @@ public class WebChannel extends AbstractChannel {
       MessageInfo msg = ctx.value(MESSAGE_INFO);
       if(msg != null) {
         NotificationInfo notification = ctx.getNotificationInfo();
-        // Update badge number
-        int badgeNumber = CommonsUtils.getService(WebNotificationStorage.class).getNumberOnBadge(notification.getTo());
-        msg.setNumberOnBadge(badgeNumber);
-        //
-        WebNotificationSender.sendJsonMessage(notification.getTo(), msg);
         notification.setTitle(msg.getBody());
+        // Only a connected user receives the message: the badge number is read
+        // for them alone
+        ContinuationService continuation = CommonsUtils.getService(ContinuationService.class);
+        if (continuation != null && continuation.isPresent(notification.getTo())) {
+          msg.setNumberOnBadge(CommonsUtils.getService(WebNotificationStorage.class).getNumberOnBadge(notification.getTo()));
+          WebNotificationSender.sendJsonMessage(notification.getTo(), msg);
+        }
       }
     } catch (Exception e) {
       LOG.error("Failed to connect with server :", e);
