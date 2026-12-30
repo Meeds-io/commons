@@ -284,14 +284,10 @@ public class JPAWebNotificationStorage implements WebNotificationStorage {
 
   @Override
   public void markAllRead(List<String> plugins, String username) {
-    List<WebUsersEntity> notifsWithBadge = webUsersDAO.findUnreadByUserAndPlugins(plugins, username);
-    if (CollectionUtils.isNotEmpty(notifsWithBadge)) {
-      notifsWithBadge.forEach(n -> {
-        n.setResetNumberOnBadge(true);
-        n.setRead(true);
-      });
-      webUsersDAO.updateAll(notifsWithBadge);
-      notifsWithBadge.forEach(n -> listenerService.broadcast(NOTIFICATION_WEB_READ_EVENT, String.valueOf(n.getId()), null));
+    List<Long> unreadIds = webUsersDAO.findUnreadIdsByUserAndPlugins(plugins, username);
+    if (CollectionUtils.isNotEmpty(unreadIds)) {
+      webUsersDAO.markAsReadByIds(unreadIds);
+      unreadIds.forEach(id -> listenerService.broadcast(NOTIFICATION_WEB_READ_EVENT, String.valueOf(id), null));
       broadcastBadgeUpdated(username);
     }
   }
@@ -336,24 +332,15 @@ public class JPAWebNotificationStorage implements WebNotificationStorage {
   }
 
   @Override
-  @ExoTransactional
   public void resetNumberOnBadge(String userId) {
-    List<WebUsersEntity> notifsWithBadge = webUsersDAO.findNotifsWithBadge(userId);
-    if (CollectionUtils.isNotEmpty(notifsWithBadge)) {
-      for (WebUsersEntity webUsersEntity : notifsWithBadge) {
-        webUsersEntity.setResetNumberOnBadge(true);
-      }
-      webUsersDAO.updateAll(notifsWithBadge);
+    if (webUsersDAO.resetNumberOnBadge(userId) > 0) {
       broadcastBadgeUpdated(userId);
     }
   }
 
   @Override
   public void resetNumberOnBadge(List<String> plugins, String username) {
-    List<WebUsersEntity> notifsWithBadge = webUsersDAO.findNotifsWithBadgeByPlugins(plugins, username);
-    if (CollectionUtils.isNotEmpty(notifsWithBadge)) {
-      notifsWithBadge.forEach(n -> n.setResetNumberOnBadge(true));
-      webUsersDAO.updateAll(notifsWithBadge);
+    if (webUsersDAO.resetNumberOnBadgeByPlugins(plugins, username) > 0) {
       broadcastBadgeUpdated(username);
     }
   }

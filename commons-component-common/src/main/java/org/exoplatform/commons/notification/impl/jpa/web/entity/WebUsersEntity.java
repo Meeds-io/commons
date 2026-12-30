@@ -42,23 +42,26 @@ import jakarta.persistence.Table;
       " WHERE u.receiver = :userId " +
       " AND u.read = FALSE" +
       " GROUP BY w.type")
-@NamedQuery(name = "NotificationsWebUsersEntity.findNotifsWithBadge", query = "SELECT u FROM NotificationsWebUsersEntity u " +
+@NamedQuery(name = "NotificationsWebUsersEntity.resetNumberOnBadge", query = "UPDATE NotificationsWebUsersEntity u " +
+    "SET u.resetNumberOnBadge = TRUE " +
     "WHERE u.receiver = :userId " +
     "AND u.resetNumberOnBadge = FALSE ")
+@NamedQuery(name = "NotificationsWebUsersEntity.resetNumberOnBadgeByPlugins", query = "UPDATE NotificationsWebUsersEntity u " +
+    "SET u.resetNumberOnBadge = TRUE " +
+    "WHERE u.receiver = :userId " +
+    "AND u.resetNumberOnBadge = FALSE " +
+    "AND EXISTS (SELECT w.id FROM NotificationsWebNotifEntity w " +
+    "            WHERE w.id = u.webNotification.id AND w.type IN (:pluginIds))")
 @NamedQuery(
-name = "NotificationsWebUsersEntity.findNotifsWithBadgeByPlugins",
-query = "SELECT u FROM NotificationsWebUsersEntity u " +
-    " INNER JOIN u.webNotification w " +
-    " ON w.type IN (:pluginIds)" +
-    " WHERE u.receiver = :userId " +
-    " AND u.resetNumberOnBadge = FALSE ")
-@NamedQuery(
-  name = "NotificationsWebUsersEntity.findUnreadByUserAndPlugins",
-  query = "SELECT u FROM NotificationsWebUsersEntity u " +
+  name = "NotificationsWebUsersEntity.findUnreadIdsByUserAndPlugins",
+  query = "SELECT u.id FROM NotificationsWebUsersEntity u " +
     " INNER JOIN u.webNotification w " +
     " ON w.type IN (:pluginIds)" +
     " WHERE u.receiver = :userId " +
     " AND u.read = FALSE ")
+@NamedQuery(name = "NotificationsWebUsersEntity.markWebNotifsAsReadByIds", query = "UPDATE NotificationsWebUsersEntity u " +
+    "SET u.read = TRUE, u.resetNumberOnBadge = TRUE " +
+    "WHERE u.id IN (:ids)")
 @NamedQuery(name = "NotificationsWebUsersEntity.markWebNotifsAsReadByUser", query = "UPDATE NotificationsWebUsersEntity u " +
     "SET u.read = TRUE " +
     "WHERE u.receiver = :userId " +

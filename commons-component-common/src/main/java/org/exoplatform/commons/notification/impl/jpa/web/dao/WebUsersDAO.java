@@ -32,6 +32,8 @@ import jakarta.persistence.TypedQuery;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
+import io.meeds.common.ContainerTransactional;
+
 import org.exoplatform.commons.api.notification.model.PluginKey;
 import org.exoplatform.commons.api.notification.model.WebNotificationFilter;
 import org.exoplatform.commons.api.persistence.ExoTransactional;
@@ -67,6 +69,8 @@ public class WebUsersDAO extends GenericDAOJPAImpl<WebUsersEntity, Long> {
   private static final String  IDS_PARAM                 = "ids";
 
   private static final String  NOTIFICATION_IDS_PARAM    = "notificationIds";
+
+  private static final int     IDS_SLICE_SIZE            = 1000;
 
   private Map<String, Boolean> filterNamedQueries        = new HashMap<>();
 
@@ -217,25 +221,63 @@ public class WebUsersDAO extends GenericDAOJPAImpl<WebUsersEntity, Long> {
     }
   }
 
-  @ExoTransactional
-  public List<WebUsersEntity> findNotifsWithBadge(String userId) {
-    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.findNotifsWithBadge", WebUsersEntity.class)
+  /**
+   * Takes every notification of a user that is still counted out of the badge
+   * number, in one statement. Entities already loaded in the persistence context
+   * keep their former value.
+   *
+   * @param userId the receiver of the notifications
+   * @return the number of notifications changed
+   */
+  @ContainerTransactional(atomic = true)
+  public int resetNumberOnBadge(String userId) {
+    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.resetNumberOnBadge")
                              .setParameter(USER_ID_PARAM, userId)
-                             .getResultList();
+                             .executeUpdate();
   }
 
-  public List<WebUsersEntity> findNotifsWithBadgeByPlugins(List<String> pluginIds, String username) {
-    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.findNotifsWithBadgeByPlugins", WebUsersEntity.class)
+  /**
+   * Same as {@link #resetNumberOnBadge(String)}, limited to the notifications of
+   * some plugins.
+   *
+   * @param pluginIds the plugins of the notifications to reset
+   * @param username the receiver of the notifications
+   * @return the number of notifications changed
+   */
+  @ContainerTransactional(atomic = true)
+  public int resetNumberOnBadgeByPlugins(List<String> pluginIds, String username) {
+    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.resetNumberOnBadgeByPlugins")
+                             .setParameter(USER_ID_PARAM, username)
+                             .setParameter(PLUGIN_IDS_PARAM, pluginIds)
+                             .executeUpdate();
+  }
+
+  /**
+   * @param pluginIds the plugins of the notifications
+   * @param username the receiver of the notifications
+   * @return the ids of the unread notifications of those plugins
+   */
+  public List<Long> findUnreadIdsByUserAndPlugins(List<String> pluginIds, String username) {
+    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.findUnreadIdsByUserAndPlugins", Long.class)
                              .setParameter(USER_ID_PARAM, username)
                              .setParameter(PLUGIN_IDS_PARAM, pluginIds)
                              .getResultList();
   }
 
-  public List<WebUsersEntity> findUnreadByUserAndPlugins(List<String> pluginIds, String username) {
-    return getEntityManager().createNamedQuery("NotificationsWebUsersEntity.findUnreadByUserAndPlugins", WebUsersEntity.class)
-                             .setParameter(USER_ID_PARAM, username)
-                             .setParameter(PLUGIN_IDS_PARAM, pluginIds)
-                             .getResultList();
+  /**
+   * Marks notifications as read and takes them out of the badge number, in one
+   * transaction, with one statement for each slice of 1,000. Entities already
+   * loaded in the persistence context keep their former values.
+   *
+   * @param ids the ids of the users' notifications to mark
+   */
+  @ContainerTransactional(atomic = true)
+  public void markAsReadByIds(List<Long> ids) {
+    for (int from = 0; from < ids.size(); from += IDS_SLICE_SIZE) {
+      getEntityManager().createNamedQuery("NotificationsWebUsersEntity.markWebNotifsAsReadByIds")
+                        .setParameter(IDS_PARAM, ids.subList(from, Math.min(from + IDS_SLICE_SIZE, ids.size())))
+                        .executeUpdate();
+    }
   }
 
   public List<WebUsersEntity> findWebNotificationsByFilter(WebNotificationFilter filter, int offset, int limit) {
