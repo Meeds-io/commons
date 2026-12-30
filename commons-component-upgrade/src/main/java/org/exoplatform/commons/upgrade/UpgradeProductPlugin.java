@@ -202,7 +202,8 @@ public abstract class UpgradeProductPlugin extends BaseComponentPlugin {
    * @param previousGroupVersion The previous version of plugin's product group (social, portal...)
    *          This parameter will be equals to '0' if first time it runs.
    * @param previousUpgradePluginExecution The previous version and execution count of plugin (retrieved from last run)
-   *          This parameter will be null if first time it runs.
+   *          This parameter will be null when no run is recorded: the first time it runs, or after a run
+   *          that failed when the product's version hadn't changed.
    * @return
    *          true: if the plugin should be executed when switching product from previousVersion to newVersion
    *          false: if the upgrade isn't necessary
