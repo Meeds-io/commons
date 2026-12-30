@@ -255,9 +255,9 @@ public class WebUsersDAOTest extends CommonsDAOJPAImplTest {
     EntityManagerHolder.get().clear();
 
     //Then
-    assertEquals(0, webUsersDAO.findWebNotifsByLastUpdatedDate(fiveDaysAgo).size());
-    assertEquals(3, webUsersDAO.findWebNotifsByLastUpdatedDate(Calendar.getInstance()).size());
-    assertEquals(1, webUsersDAO.findWebNotifsByLastUpdatedDate(yesterday).size());
+    assertEquals(0, webUsersDAO.findWebNotifsToPurge(fiveDaysAgo, 0, 10).size());
+    assertEquals(3, webUsersDAO.findWebNotifsToPurge(Calendar.getInstance(), 0, 10).size());
+    assertEquals(1, webUsersDAO.findWebNotifsToPurge(yesterday, 0, 10).size());
 
     assertEquals(3, webUsersDAO.findWebNotifsOfUserByLastUpdatedDate("user1", Calendar.getInstance()).size());
     assertEquals(0, webUsersDAO.findWebNotifsOfUserByLastUpdatedDate("user2", Calendar.getInstance()).size());

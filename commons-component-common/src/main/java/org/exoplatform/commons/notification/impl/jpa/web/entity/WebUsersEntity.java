@@ -103,12 +103,16 @@ query = "SELECT u FROM NotificationsWebUsersEntity u " +
 @NamedQuery(name = "NotificationsWebUsersEntity.findWebNotifsOfUserByLastUpdatedDate", query = "SELECT u FROM NotificationsWebUsersEntity u " +
     "WHERE u.receiver = :userId " +
     "AND u.updateDate < :calendar ")
-@NamedQuery(name = "NotificationsWebUsersEntity.findWebNotifsByLastUpdatedDate", query = "SELECT u FROM NotificationsWebUsersEntity u " +
-    "JOIN FETCH u.webNotification w " +
-    "WHERE u.updateDate < :calendar ")
-@NamedQuery(name = "NotificationsWebUsersEntity.countWebNotifsByLastUpdatedDate", query = "SELECT count(u) FROM NotificationsWebUsersEntity u " +
-    "JOIN u.webNotification w " +
-    "WHERE u.updateDate < :calendar ")
+@NamedQuery(name = "NotificationsWebUsersEntity.findWebNotifsToPurge",
+    query = "SELECT u.id, u.receiver, u.resetNumberOnBadge, u.webNotification.id FROM NotificationsWebUsersEntity u " +
+      "WHERE u.updateDate < :calendar " +
+      "AND u.id > :lastId " +
+      "ORDER BY u.id ")
+@NamedQuery(name = "NotificationsWebUsersEntity.findNamedNotificationIds",
+    query = "SELECT DISTINCT u.webNotification.id FROM NotificationsWebUsersEntity u " +
+      "WHERE u.webNotification.id IN (:notificationIds) ")
+@NamedQuery(name = "NotificationsWebUsersEntity.deleteByIds",
+    query = "DELETE FROM NotificationsWebUsersEntity u WHERE u.id IN (:ids) AND u.updateDate < :calendar ")
 public class WebUsersEntity {
   @Id
   @Column(name = "WEB_NOTIFS_USERS_ID")
