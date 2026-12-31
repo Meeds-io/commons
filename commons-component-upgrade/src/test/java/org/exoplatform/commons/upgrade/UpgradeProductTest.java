@@ -21,11 +21,17 @@ package org.exoplatform.commons.upgrade;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.commons.lang3.StringUtils;
+import org.slf4j.LoggerFactory;
 import org.exoplatform.commons.api.settings.SettingService;
+import org.exoplatform.commons.api.settings.SettingValue;
+import org.exoplatform.commons.api.settings.data.Scope;
 import org.exoplatform.commons.info.MissingProductInformationException;
 import org.exoplatform.commons.info.ProductInformations;
 import org.exoplatform.commons.testing.BaseCommonsTestCase;
@@ -36,6 +42,11 @@ import org.exoplatform.component.test.ContainerScope;
 import org.exoplatform.container.configuration.ConfigurationManager;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.container.xml.ValueParam;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 
 @ConfiguredBy({
   @ConfigurationUnit(scope = ContainerScope.PORTAL, path = "conf/exo.commons.component.upgrade-local-configuration.xml"),
@@ -528,6 +539,139 @@ public class UpgradeProductTest extends BaseCommonsTestCase {
     assertTrue(UpgradePluginErrorFirstCall.PROCESSED);
   }
 
+  public void testUpgradeFailedAtAnUnchangedVersionIsAttemptedAgain() throws Exception {
+    productInformations.setFirstRun(false);
+    updateNewProductionInformations(NEW_PRODUCT_INFORMATIONS_FILE);
+    resetPreviousProductInformation(NEW_PRODUCT_INFORMATIONS_FILE);
+
+    UpgradePluginErrorFirstCall.PROCESSED = false;
+    UpgradePluginErrorFirstCall.COUNT = new AtomicLong(0);
+    UpgradePluginErrorFirstCall upgradeProductPlugin = new UpgradePluginErrorFirstCall(socialPluginParams());
+    upgradeProductPlugin.setName("UpgradePluginErrorAtUnchangedVersion");
+    upgradeService.addUpgradePlugin(upgradeProductPlugin);
+
+    upgradeService.start();
+    assertEquals(1, UpgradePluginErrorFirstCall.COUNT.get());
+    assertFalse(UpgradePluginErrorFirstCall.PROCESSED);
+
+    upgradeService.start();
+    assertEquals(2, UpgradePluginErrorFirstCall.COUNT.get());
+    assertTrue(UpgradePluginErrorFirstCall.PROCESSED);
+
+    // Not run again once it succeeded
+    upgradeService.start();
+    assertEquals(2, UpgradePluginErrorFirstCall.COUNT.get());
+  }
+
+  public void testUpgradeThatMissesAClassFailsWithoutStoppingTheStartup() throws Exception {
+    productInformations.setFirstRun(false);
+    updateNewProductionInformations(NEW_PRODUCT_INFORMATIONS_FILE);
+    resetPreviousProductInformation(NEW_PRODUCT_INFORMATIONS_FILE);
+
+    UpgradeProductPlugin failsWhileUpgrading = new UpgradeProductPlugin(socialPluginParams()) {
+      @Override
+      public void processUpgrade(String oldVersion, String newVersion) {
+        throw new NoClassDefFoundError("org/exoplatform/MissingClass");
+      }
+    };
+    failsWhileUpgrading.setName("UpgradePluginMissingAClass");
+    UpgradeProductPlugin failsBeforeUpgrading = new UpgradeProductPlugin(socialPluginParams()) {
+      @Override
+      public void beforeUpgrade() {
+        throw new NoClassDefFoundError("org/exoplatform/MissingClass");
+      }
+
+      @Override
+      public void processUpgrade(String oldVersion, String newVersion) {
+        // Not reached
+      }
+    };
+    failsBeforeUpgrading.setName("UpgradePluginMissingAClassBefore");
+    UpgradeProductPlugin nextUpgrade = new UpgradeProductPlugin(socialPluginParams()) {
+      @Override
+      public void processUpgrade(String oldVersion, String newVersion) {
+        // Nothing to upgrade
+      }
+    };
+    nextUpgrade.setName("UpgradePluginAfterTheFailedOnes");
+    upgradeService.addUpgradePlugin(failsWhileUpgrading);
+    upgradeService.addUpgradePlugin(failsBeforeUpgrading);
+    upgradeService.addUpgradePlugin(nextUpgrade);
+
+    upgradeService.start();
+
+    assertNull(storedRecord(failsWhileUpgrading.getName()));
+    assertNull(storedRecord(failsBeforeUpgrading.getName()));
+    assertEquals("1.0-M5;1", storedRecord(nextUpgrade.getName()));
+  }
+
+  public void testAsynchronousUpgradeThatFailsBeforeItRunsIsLogged() throws Exception {
+    productInformations.setFirstRun(false);
+    updateNewProductionInformations(NEW_PRODUCT_INFORMATIONS_FILE);
+    resetPreviousProductInformation(OLD_PRODUCT_INFORMATIONS_FILE);
+
+    InitParams params = socialPluginParams();
+    ValueParam param = new ValueParam();
+    param.setName(UpgradeProductPlugin.UPGRADE_PLUGIN_ASYNC);
+    param.setValue("true");
+    params.addParameter(param);
+    UpgradeProductPlugin failsBeforeUpgrading = new UpgradeProductPlugin(params) {
+      @Override
+      public void beforeUpgrade() {
+        throw new NoClassDefFoundError("org/exoplatform/MissingClass");
+      }
+
+      @Override
+      public void processUpgrade(String oldVersion, String newVersion) {
+        // Not reached
+      }
+    };
+    failsBeforeUpgrading.setName("UpgradePluginAsynchronousMissingAClassBefore");
+    upgradeService.addUpgradePlugin(failsBeforeUpgrading);
+
+    CountDownLatch logged = new CountDownLatch(1);
+    AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+      @Override
+      protected void append(ILoggingEvent event) {
+        if (event.getLevel() == Level.ERROR && event.getFormattedMessage().contains(failsBeforeUpgrading.getName())) {
+          logged.countDown();
+        }
+      }
+    };
+    appender.start();
+    Logger logger = (Logger) LoggerFactory.getLogger(UpgradeProductService.class);
+    logger.addAppender(appender);
+    try {
+      upgradeService.start();
+
+      // The upgrade runs on a thread of the service
+      assertTrue(logged.await(10, TimeUnit.SECONDS));
+    } finally {
+      logger.detachAppender(appender);
+    }
+  }
+
+  public void testFormerVersionIsRecordedBeforeTheUpgradeOfAVersionChange() throws Exception {
+    productInformations.setFirstRun(false);
+    updateNewProductionInformations(NEW_PRODUCT_INFORMATIONS_FILE);
+    resetPreviousProductInformation(OLD_PRODUCT_INFORMATIONS_FILE);
+
+    List<String> recordsSeenByTheUpgrade = new ArrayList<>();
+    UpgradeProductPlugin upgradeProductPlugin = new UpgradeProductPlugin(socialPluginParams()) {
+      @Override
+      public void processUpgrade(String oldVersion, String newVersion) {
+        recordsSeenByTheUpgrade.add(storedRecord(getName()));
+      }
+    };
+    upgradeProductPlugin.setName("UpgradePluginOfAVersionChange");
+    upgradeService.addUpgradePlugin(upgradeProductPlugin);
+
+    upgradeService.start();
+
+    assertEquals(List.of("1.0-M1;0"), recordsSeenByTheUpgrade);
+    assertEquals("1.0-M5;1", storedRecord(upgradeProductPlugin.getName()));
+  }
+
   public void testUpgradeStatus() {
     InitParams params;
     ValueParam param;
@@ -757,6 +901,22 @@ public class UpgradeProductTest extends BaseCommonsTestCase {
     public boolean isLocked() {
       return locked;
     }
+  }
+
+  private InitParams socialPluginParams() {
+    InitParams params = new InitParams();
+    ValueParam param = new ValueParam();
+    param.setName("product.group.id");
+    param.setValue("org.exoplatform.social");
+    params.addParameter(param);
+    return params;
+  }
+
+  private String storedRecord(String pluginName) {
+    SettingValue<?> storedValue = settingService.get(UpgradeProductService.UPGRADE_PRODUCT_CONTEXT,
+                                                     Scope.APPLICATION.id(pluginName),
+                                                     "UPGRADE_PLUGIN_VERSION");
+    return storedValue == null ? null : storedValue.getValue().toString();
   }
 
   private void resetPreviousProductInformation(String filePath) throws Exception {
