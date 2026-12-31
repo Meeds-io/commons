@@ -19,6 +19,7 @@
 package org.exoplatform.commons.search.es.client;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -52,6 +53,9 @@ public class ElasticIndexingClient extends ElasticClient {
 
   private int                 maxPoolConnections;
 
+  /** Set once the account of the platform is refused the health of an index */
+  private boolean             healthRefusalLogged;
+
   public ElasticIndexingClient(ElasticIndexingAuditTrail auditTrail) {
     super(auditTrail);
     if (auditTrail == null) {
@@ -69,6 +73,10 @@ public class ElasticIndexingClient extends ElasticClient {
 
   /**
    * Send request to ES to create a new index
+   *
+   * @return true when this request created the index, false when it exists
+   *         already
+   * @throws ElasticClientException when the index can't be created
    */
   public boolean sendCreateIndexRequest(String index, String settings, String mappings) {
     String indexURL = urlClient + "/" + index;
@@ -87,7 +95,15 @@ public class ElasticIndexingClient extends ElasticClient {
                        responseCreate.getStatusCode(),
                        responseCreate.getMessage(),
                        (System.currentTimeMillis() - startTime));
-      return true;
+      if (responseCreate.getStatusCode() == HttpStatus.SC_OK) {
+        return true;
+      } else if (sendIsIndexExistsRequest(index)) {
+        LOG.info("Index {} has been created by another server in the meantime.", index);
+        return false;
+      } else {
+        throw new ElasticClientException("Can't create index " + index + ", response code = " + responseCreate.getStatusCode()
+            + ", message = " + ElasticIndexingAuditTrail.hideAnswerValues(responseCreate.getMessage()));
+      }
     }
   }
 
@@ -126,10 +142,13 @@ public class ElasticIndexingClient extends ElasticClient {
    * @param index
    * @param pipelineName
    * @param processorMappings
+   * @throws ElasticClientException when the search server doesn't answer, or
+   *           refuses a request for the time being
    */
   public void sendCreateAttachmentPipelineRequest(String index, String pipelineName, String processorMappings) {
     String url = urlClient + "/_ingest/pipeline/" + pipelineName;
     ElasticResponse responseExists = sendHttpGetRequest(url);
+    failIfRefusedForNow(responseExists, pipelineName);
     if (responseExists.getStatusCode() == HttpStatus.SC_OK || responseExists.getStatusCode() == HttpStatus.SC_NOT_FOUND
         || responseExists.getStatusCode() == HttpStatus.SC_BAD_REQUEST) {
       if (EMPTY_JSON.equals(responseExists.getMessage())) {
@@ -143,11 +162,25 @@ public class ElasticIndexingClient extends ElasticClient {
                          response.getStatusCode(),
                          response.getMessage(),
                          (System.currentTimeMillis() - startTime));
+        failIfRefusedForNow(response, pipelineName);
       } else {
         LOG.info("Pipeline already exists for index {}. Pipeline creation requests will not be sent.", index);
       }
     } else {
       LOG.error("Error while creating pipeline: Unsupported HttpStatusCode {}. url={}", responseExists.getStatusCode(), url);
+    }
+  }
+
+  /**
+   * Fails on a refusal that may not last (429 or 5xx), so that a new try sends
+   * the request again. Any other refusal is only logged: it lasts, and would
+   * hold the indexing of every type
+   */
+  private void failIfRefusedForNow(ElasticResponse response, String pipelineName) {
+    int status = response.getStatusCode();
+    if (status == HttpStatus.SC_TOO_MANY_REQUESTS || status >= HttpStatus.SC_INTERNAL_SERVER_ERROR) {
+      throw new ElasticClientException("Can't create pipeline " + pipelineName + ", response code = " + status
+          + ", message = " + ElasticIndexingAuditTrail.hideAnswerValues(response.getMessage()));
     }
   }
 
@@ -216,6 +249,36 @@ public class ElasticIndexingClient extends ElasticClient {
   }
 
   /**
+   * Send request to ES to get every index with its aliases
+   *
+   * @return the aliases of each index, by index name
+   */
+  @SuppressWarnings("unchecked")
+  public Map<String, Set<String>> sendGetAliasesRequest() {
+    Map<String, Set<String>> aliases = new HashMap<>();
+    for (Map.Entry<?, ?> index : readAliases().entrySet()) {
+      JSONObject indexAliases = (JSONObject) ((Map<?, ?>) index.getValue()).get("aliases");
+      aliases.put((String) index.getKey(), indexAliases.keySet());
+    }
+    return aliases;
+  }
+
+  private Map<?, ?> readAliases() {
+    String aliasesURL = urlClient + "/_aliases";
+    ElasticResponse responseAliases = sendHttpGetRequest(aliasesURL);
+    // An ES communication can happen, so throw an exception
+    if (responseAliases.getStatusCode() != HttpStatus.SC_OK) {
+      throw new ElasticClientException("Can't get aliases from URL " + aliasesURL);
+    }
+    String jsonResponse = responseAliases.getMessage();
+    try {
+      return (Map<?, ?>) new JSONParser().parse(jsonResponse);
+    } catch (ParseException e) {
+      throw new ElasticClientException("Unable to parse JSON response: " + jsonResponse, e);
+    }
+  }
+
+  /**
    * Send request to ES to get index aliases
    */
   @SuppressWarnings("unchecked")
@@ -225,21 +288,7 @@ public class ElasticIndexingClient extends ElasticClient {
     // Test if he alias already exists
     if (responseExists.getStatusCode() == HttpStatus.SC_OK) {
       // Get all aliases information
-      String aliasesURL = urlClient + "/_aliases";
-      ElasticResponse responseAliases = sendHttpGetRequest(aliasesURL);
-      // An ES communication can happen, so throw an exception
-      if (responseAliases.getStatusCode() != HttpStatus.SC_OK) {
-        throw new ElasticClientException("Can't get aliases from URL " + aliasesURL);
-      }
-      String jsonResponse = responseAliases.getMessage();
-      // Parse aliases mappings
-      JSONParser parser = new JSONParser();
-      Map<?, ?> json;
-      try {
-        json = (Map<?, ?>) parser.parse(jsonResponse);
-      } catch (ParseException e) {
-        throw new ElasticClientException("Unable to parse JSON response: " + jsonResponse, e);
-      }
+      Map<?, ?> json = readAliases();
 
       // if alias exists and old index doesn't exist
       // this means the alias is made on new index name
@@ -285,6 +334,11 @@ public class ElasticIndexingClient extends ElasticClient {
 
   /**
    * Send request to ES to get version
+   *
+   * @return the version number of the search server
+   * @throws ElasticClientException when the server doesn't answer, or doesn't
+   *           know its indexes yet: its cluster isn't formed, and a question
+   *           about an index that exists would be answered as if it didn't
    */
   public String sendGetESVersion() {
     ElasticResponse mappingsResponse = sendHttpGetRequest(urlClient);
@@ -299,6 +353,9 @@ public class ElasticIndexingClient extends ElasticClient {
         throw new ElasticClientException("Unable to parse JSON response: " + jsonResponse, e);
       }
 
+      if ("_na_".equals(json.get("cluster_uuid"))) {
+        throw new ElasticClientException("The search server doesn't know its indexes yet, its cluster isn't formed (cluster_uuid '_na_')");
+      }
       if (!json.containsKey("version")) {
         throw new ElasticClientException("Unexpected content in JSON response from ES: " + jsonResponse);
       }
@@ -307,6 +364,41 @@ public class ElasticIndexingClient extends ElasticClient {
       throw new ElasticClientException("Uknow response code was sent by ES: \\n\\t\\t code = " + mappingsResponse.getStatusCode()
           + ", \\n\\t\\t message: " + mappingsResponse.getMessage());
     }
+  }
+
+  /**
+   * Send request to ES to read whether an index is loaded
+   *
+   * @param index an index known to exist: the health of an unknown one is red
+   *          too
+   * @return true while a primary shard of the index isn't loaded: it can't be
+   *         searched nor copied then. False too when the account of the platform
+   *         may not read its health
+   * @throws ElasticClientException when the health can't be read
+   */
+  public boolean sendIsIndexRedRequest(String index) {
+    ElasticResponse response = sendHttpGetRequest(urlClient + "/_cluster/health/" + index + "?timeout=0s");
+    if (response.getStatusCode() == HttpStatus.SC_FORBIDDEN) {
+      if (!healthRefusalLogged) {
+        healthRefusalLogged = true;
+        LOG.warn("The search server refuses the health of index {} to the account of the platform: an index upgrade doesn't wait for the old index to be loaded",
+                 index);
+      }
+      return false;
+    }
+    // 408 is the answer when the time-out of 0s is over, with the health in it
+    if (response.getStatusCode() == HttpStatus.SC_OK || response.getStatusCode() == HttpStatus.SC_REQUEST_TIMEOUT) {
+      try {
+        Object status = ((JSONObject) new JSONParser().parse(response.getMessage())).get("status");
+        if (status != null) {
+          return "red".equals(status);
+        }
+      } catch (ParseException e) {
+        throw new ElasticClientException("Unable to parse JSON response: " + response.getMessage(), e);
+      }
+    }
+    throw new ElasticClientException("Can't get the health of index " + index + ", response code = " + response.getStatusCode()
+        + ", message = " + response.getMessage());
   }
 
   /**
