@@ -18,12 +18,24 @@
  */
 package org.exoplatform.commons.notification.channel;
 
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+
+import java.lang.reflect.Field;
+
 import org.exoplatform.commons.api.notification.channel.AbstractChannel;
 import org.exoplatform.commons.api.notification.channel.ChannelManager;
 import org.exoplatform.commons.api.notification.model.ChannelKey;
 import org.exoplatform.commons.api.notification.model.PluginKey;
 import org.exoplatform.commons.notification.BaseNotificationTestCase;
 import org.exoplatform.commons.notification.plugin.PluginTest;
+
+import groovy.text.GStringTemplateEngine;
+import groovy.text.Template;
 
 public class ChannelManagerTest extends BaseNotificationTestCase {
   private ChannelManager manager;
@@ -49,5 +61,31 @@ public class ChannelManagerTest extends BaseNotificationTestCase {
     String actual = channel.getTemplateFilePath(PluginKey.key(PluginTest.ID));
     String expected = "classpath:/groovy/notification/template/TestPlugin.gtmpl";
     assertEquals(expected, actual);
+  }
+
+  public void testTheTemplatesAreNotCompiledAtTheStart() throws Exception {
+    GStringTemplateEngine engine = spy(new GStringTemplateEngine());
+    GStringTemplateEngine previousEngine = replaceEngine(engine);
+    try {
+      ((ChannelManagerImpl) manager).start();
+      verify(engine, never()).createTemplate(anyString());
+
+      Template template = manager.getChannel(ChannelKey.key(MailChannel.ID))
+                                 .getTemplateBuilder(PluginKey.key(PluginTest.ID))
+                                 .getTemplateEngine();
+      assertNotNull(template.make());
+      verify(engine, times(1)).createTemplate(contains("the test plugin: $VALUE"));
+    } finally {
+      replaceEngine(previousEngine);
+      ((ChannelManagerImpl) manager).start();
+    }
+  }
+
+  private GStringTemplateEngine replaceEngine(GStringTemplateEngine engine) throws ReflectiveOperationException {
+    Field field = ChannelManagerImpl.class.getDeclaredField("gTemplateEngine");
+    field.setAccessible(true); // NOSONAR
+    GStringTemplateEngine previousEngine = (GStringTemplateEngine) field.get(manager);
+    field.set(manager, engine);
+    return previousEngine;
   }
 }

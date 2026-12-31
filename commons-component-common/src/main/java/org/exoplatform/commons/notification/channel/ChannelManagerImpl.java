@@ -34,6 +34,7 @@ import org.exoplatform.commons.api.notification.channel.template.TemplateProvide
 import org.exoplatform.commons.api.notification.lifecycle.AbstractNotificationLifecycle;
 import org.exoplatform.commons.api.notification.model.ChannelKey;
 import org.exoplatform.commons.api.notification.model.PluginKey;
+import org.exoplatform.commons.notification.template.LazyGroovyTemplate;
 import org.exoplatform.commons.notification.template.TemplateUtils;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
@@ -141,8 +142,8 @@ public class ChannelManagerImpl implements ChannelManager, Startable {
   }
 
   /**
-   * Makes the template file to Groovy template. It's ready to generate the
-   * message. Why needs to do this way? - TemplateBuilder and TemplateProvider
+   * Makes the template file to Groovy template, compiled when the first message
+   * needs it. Why needs to do this way? - TemplateBuilder and TemplateProvider
    * can be extensible or override. So only final list to make the template. -
    * Don't waste time to build the template for useless template.
    * 
@@ -156,14 +157,12 @@ public class ChannelManagerImpl implements ChannelManager, Startable {
       PluginKey pluginKey = entry.getKey();
       String templatePath = entry.getValue();
       if (templatePath != null && templatePath.length() > 0) {
-        try {
-          AbstractTemplateBuilder builder = builders.get(pluginKey);
-          if (builder != null) {
-            String template = TemplateUtils.loadGroovyTemplate(templatePath);
-            builder.setTemplateEngine(gTemplateEngine.createTemplate(template));
-          }
-        } catch (Exception e) {
-          LOG.warn("Failed to build groovy template engine for: " + pluginKey.getId() + " templatePath: " + templatePath, e);
+        AbstractTemplateBuilder builder = builders.get(pluginKey);
+        if (builder != null) {
+          String template = TemplateUtils.loadGroovyTemplate(templatePath);
+          builder.setTemplateEngine(new LazyGroovyTemplate(gTemplateEngine,
+                                                           template,
+                                                           pluginKey.getId() + " templatePath: " + templatePath));
         }
       }
     }

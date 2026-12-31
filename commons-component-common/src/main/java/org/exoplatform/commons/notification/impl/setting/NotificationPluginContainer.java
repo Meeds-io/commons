@@ -36,6 +36,7 @@ import org.exoplatform.commons.api.notification.plugin.BaseNotificationPlugin;
 import org.exoplatform.commons.api.notification.plugin.config.PluginConfig;
 import org.exoplatform.commons.api.notification.service.setting.PluginContainer;
 import org.exoplatform.commons.api.notification.service.setting.PluginSettingService;
+import org.exoplatform.commons.notification.template.LazyGroovyTemplate;
 import org.exoplatform.commons.notification.template.ResourceBundleConfigDeployer;
 import org.exoplatform.commons.notification.template.TemplateUtils;
 import org.exoplatform.commons.utils.CommonsUtils;
@@ -143,12 +144,8 @@ public class NotificationPluginContainer implements PluginContainer, Startable {
     //
     String templatePath = plugin.getTemplatePath();
     if (templatePath != null && templatePath.length() > 0) {
-      try {
-        String template = TemplateUtils.loadGroovyTemplate(templatePath);
-        plugin.setTemplateEngine(gTemplateEngine.createTemplate(template));
-      } catch (Exception e) {
-        LOG.warn("Failed to build groovy template engine for: " + plugin.getId(), e);
-      }
+      String template = TemplateUtils.loadGroovyTemplate(templatePath);
+      plugin.setTemplateEngine(new LazyGroovyTemplate(gTemplateEngine, template, plugin.getId()));
     }
     
   }
@@ -166,7 +163,7 @@ public class NotificationPluginContainer implements PluginContainer, Startable {
       String templatePath = plugin.getPluginConfigs().get(0).getTemplateConfig().getTemplatePath();
       //String templatePath = "";
       String template = TemplateUtils.loadGroovyTemplate(templatePath);
-      plugin.setTemplateEngine(gTemplateEngine.createTemplate(template));
+      plugin.setTemplateEngine(new LazyGroovyTemplate(gTemplateEngine, template, plugin.getId()));
     } catch (Exception e) {
       LOG.debug("Failed to register notification plugin " + plugin.getId(), e);
     }
@@ -178,7 +175,7 @@ public class NotificationPluginContainer implements PluginContainer, Startable {
       String templatePath = plugin.getPluginConfigs().get(0).getTemplateConfig().getTemplatePath();
       //String templatePath = "";
       String template = TemplateUtils.loadGroovyTemplate(templatePath);
-      plugin.setTemplateEngine(gTemplateEngine.createTemplate(template));
+      plugin.setTemplateEngine(new LazyGroovyTemplate(gTemplateEngine, template, plugin.getId()));
     } catch (Exception e) {
       LOG.debug("Failed to register notification plugin " + plugin.getId(), e);
     }
