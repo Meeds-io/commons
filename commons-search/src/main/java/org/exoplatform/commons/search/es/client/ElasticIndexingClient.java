@@ -18,8 +18,10 @@
  */
 package org.exoplatform.commons.search.es.client;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -424,15 +426,21 @@ public class ElasticIndexingClient extends ElasticClient {
   /**
    * This operation reindex the documents from old index/type to new index/type
    * mapping. A pipeline could be used when reindexing in case Ingest Attachment
-   * plugin is used by a target type.
+   * plugin is used by a target type. Only the documents the new index lacks are
+   * written, and the new index is refreshed once they are. The request doesn't
+   * wait for the copy, whose state is read with
+   * {@link #sendGetTaskRequest(String)}.
    *
    * @param index    target index name
    * @param oldIndex source index name
+   * @param pipeline ingest pipeline of the copy, if any
+   * @return the identifier of the task that copies the documents
+   * @throws ElasticClientException when the copy isn't started
    */
-  public void sendReindexTypeRequest(String index, String oldIndex, String pipeline) {
+  public String sendReindexTypeRequest(String index, String oldIndex, String pipeline) {
     long startTime = System.currentTimeMillis();
     String request = getReindexRequestContent(index, oldIndex, pipeline);
-    ElasticResponse response = sendHttpPostRequest(urlClient + "/_reindex", request);
+    ElasticResponse response = sendHttpPostRequest(urlClient + "/_reindex?wait_for_completion=false&refresh=true", request);
     auditTrail.audit(ElasticIndexingAuditTrail.REINDEX_TYPE,
                      null,
                      index,
@@ -443,6 +451,147 @@ public class ElasticIndexingClient extends ElasticClient {
       throw new ElasticClientException("Can't reindex index " + index + ", response code = "
           + response.getStatusCode()
           + ", message = " + ElasticIndexingAuditTrail.hideAnswerValues(response.getMessage()));
+    }
+    Object task = parseAnswer(response.getMessage()).get("task");
+    if (!(task instanceof String)) {
+      throw new ElasticClientException("Can't reindex index " + index + ": the answer names no task");
+    }
+    return (String) task;
+  }
+
+  /**
+   * Reads the state of a copy of documents started with
+   * {@link #sendReindexTypeRequest(String, String, String)}. A task the search
+   * engine no longer knows is an ended copy that failed.
+   *
+   * @param taskId identifier of the task
+   * @return the state of the copy
+   * @throws ElasticClientException when the state can't be read
+   */
+  public ReindexTask sendGetTaskRequest(String taskId) {
+    ElasticResponse response = sendHttpGetRequest(urlClient + "/_tasks/" + taskId);
+    if (response.getStatusCode() == HttpStatus.SC_NOT_FOUND) {
+      return new ReindexTask(true, "the search engine no longer knows the task " + taskId, 0, 0);
+    }
+    if (response.getStatusCode() != HttpStatus.SC_OK) {
+      throw new ElasticClientException("Can't get task " + taskId + ", response code = " + response.getStatusCode()
+          + ", message = " + ElasticIndexingAuditTrail.hideAnswerValues(response.getMessage()));
+    }
+    JSONObject task = parseAnswer(response.getMessage());
+    JSONObject status = task.get("task") instanceof JSONObject running && running.get("status") instanceof JSONObject s ? s
+                                                                                                                   : new JSONObject();
+    long created = status.get("created") instanceof Long count ? count : 0;
+    long total = status.get("total") instanceof Long count ? count : 0;
+    if (!Boolean.TRUE.equals(task.get("completed"))) {
+      return new ReindexTask(false, null, created, total);
+    }
+    // A copy that was stopped or that rejected documents ends without error
+    if (task.get("error") == null && task.get("response") instanceof JSONObject copy
+        && !(copy.get("failures") instanceof JSONArray failures && !failures.isEmpty())
+        && !Boolean.TRUE.equals(copy.get("timed_out"))
+        && copy.get("canceled") == null) {
+      return new ReindexTask(true, null, created, total);
+    }
+    return new ReindexTask(true, describeFailure(task), created, total);
+  }
+
+  /**
+   * @param source the index that the copies of an upgrade read
+   * @param index the index that they write into
+   * @return the copies running into the index, those reading the source apart
+   * @throws ElasticClientException when the running copies can't be read, or
+   *           can be read in part only
+   */
+  public RunningCopies sendGetRunningCopiesRequest(String source, String index) {
+    ElasticResponse response = sendHttpGetRequest(urlClient + "/_tasks?actions=*reindex&detailed=true");
+    Map<?, ?> answer = response.getStatusCode() == HttpStatus.SC_OK ? parseAnswer(response.getMessage())
+                                                                    : Collections.emptyMap();
+    // With the failure of a node or of a task, the list misses their copies
+    if (!(answer.get("nodes") instanceof JSONObject nodes) || answer.get("node_failures") != null
+        || answer.get("task_failures") != null) {
+      throw new ElasticClientException("Can't get the running copies, response code = " + response.getStatusCode()
+          + ", message = " + ElasticIndexingAuditTrail.hideAnswerValues(response.getMessage()));
+    }
+    String copyOfSource = "reindex from [" + source + "] to [" + index + "]";
+    String destination = " to [" + index + "]";
+    List<String> ofSource = new ArrayList<>();
+    List<String> others = new ArrayList<>();
+    for (Object node : nodes.values()) {
+      if (node instanceof JSONObject content && content.get("tasks") instanceof JSONObject tasks) {
+        for (Object task : tasks.entrySet()) {
+          Map.Entry<?, ?> entry = (Map.Entry<?, ?>) task;
+          // The copy itself, not one of its slices
+          if (entry.getValue() instanceof JSONObject running && running.get("parent_task_id") == null) {
+            String description = String.valueOf(running.get("description"));
+            if (description.equals(copyOfSource)) {
+              ofSource.add((String) entry.getKey());
+            } else if (description.contains(destination)) {
+              others.add((String) entry.getKey());
+            }
+          }
+        }
+      }
+    }
+    return new RunningCopies(ofSource, others);
+  }
+
+  /**
+   * What stopped an ended copy, or how many documents it refused and the first
+   * of them, without the values the engine quotes
+   */
+  private String describeFailure(JSONObject task) {
+    if (task.get("response") instanceof JSONObject copy && copy.get("failures") instanceof JSONArray failures
+        && !failures.isEmpty()) {
+      return failures.size() + " documents refused, the first ones: "
+          + ElasticIndexingAuditTrail.hideAnswerValues(failures.subList(0, Math.min(3, failures.size())).toString());
+    }
+    Object cause = task.get("error") != null ? task.get("error") : task.get("response");
+    return ElasticIndexingAuditTrail.hideAnswerValues(String.valueOf(cause));
+  }
+
+  /**
+   * @param index name of an index, not of an alias
+   * @return the <code>_meta</code> of the mapping of the index, empty when it has
+   *         none
+   * @throws ElasticClientException when the mapping can't be read
+   */
+  @SuppressWarnings("unchecked")
+  public Map<String, Object> sendGetIndexMetaRequest(String index) {
+    ElasticResponse response = sendHttpGetRequest(urlClient + "/" + index + "/_mapping");
+    if (response.getStatusCode() == HttpStatus.SC_OK
+        && parseAnswer(response.getMessage()).get(index) instanceof JSONObject answer
+        && answer.get("mappings") instanceof JSONObject mappings) {
+      return mappings.get("_meta") instanceof JSONObject meta ? meta : new JSONObject();
+    }
+    throw new ElasticClientException("Can't get the mapping of index " + index + ", response code = "
+        + response.getStatusCode() + ", message = " + ElasticIndexingAuditTrail.hideAnswerValues(response.getMessage()));
+  }
+
+  /**
+   * Sets one entry of the <code>_meta</code> of the mapping of an index, the
+   * other entries kept
+   *
+   * @param index name of an index, not of an alias
+   * @param key name of the entry
+   * @param value value of the entry: a map, a list, a string, a number or a
+   *          boolean, or null to remove the entry
+   * @throws ElasticClientException when the mapping can't be updated
+   */
+  @SuppressWarnings("unchecked")
+  public void sendPutIndexMetaRequest(String index, String key, Object value) {
+    JSONObject meta = new JSONObject();
+    meta.putAll(sendGetIndexMetaRequest(index));
+    if (value == null) {
+      meta.remove(key);
+    } else {
+      meta.put(key, value);
+    }
+    JSONObject request = new JSONObject();
+    request.put("_meta", meta);
+    ElasticResponse response = sendHttpPutRequest(urlClient + "/" + index + "/_mapping", request.toJSONString());
+    if (response.getStatusCode() != HttpStatus.SC_OK) {
+      throw new ElasticClientException("Can't update the mapping of index " + index + ", response code = "
+          + response.getStatusCode() + ", message = " + ElasticIndexingAuditTrail.hideAnswerValues(response.getMessage()));
     }
   }
 
@@ -463,6 +612,22 @@ public class ElasticIndexingClient extends ElasticClient {
     } else {
       throw new ElasticClientException("Can't get index '" + index + "' status");
     }
+  }
+
+  /**
+   * The exception doesn't quote the answer, which may hold indexed values
+   */
+  private JSONObject parseAnswer(String answer) {
+    Object parsed;
+    try {
+      parsed = new JSONParser().parse(answer);
+    } catch (ParseException e) {
+      throw new ElasticClientException("Unable to parse the JSON answer of the search engine", e);
+    }
+    if (parsed instanceof JSONObject json) {
+      return json;
+    }
+    throw new ElasticClientException("The answer of the search engine isn't a JSON object");
   }
 
   private void refreshIndex(String index) {
@@ -570,7 +735,11 @@ public class ElasticIndexingClient extends ElasticClient {
     if (pipeline != null) {
       reindexDestRequest.put("pipeline", pipeline);
     }
+    // A document the new index already has is newer than the copied one, or the
+    // same: it stays, and it isn't a failure of the copy
+    reindexDestRequest.put("op_type", "create");
     reindexRequest.put("dest", reindexDestRequest);
+    reindexRequest.put("conflicts", "proceed");
 
     String request = reindexRequest.toJSONString();
 

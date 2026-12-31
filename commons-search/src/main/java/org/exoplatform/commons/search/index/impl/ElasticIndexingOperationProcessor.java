@@ -20,15 +20,13 @@ package org.exoplatform.commons.search.index.impl;
 
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.function.LongSupplier;
+
+import jakarta.persistence.EntityManager;
 
 import org.apache.commons.lang3.StringUtils;
 
 import org.exoplatform.commons.api.persistence.ExoTransactional;
-import org.exoplatform.container.ExoContainer;
-import org.exoplatform.container.ExoContainerContext;
 import org.picocontainer.Startable;
 
 import org.exoplatform.commons.persistence.impl.EntityManagerService;
@@ -64,7 +62,7 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
   /** How long an upgrade waits for its old index to be loaded */
   private static final Duration              OLD_INDEX_LOAD_WAIT                 = Duration.ofMinutes(10);
 
-  /** How often a state that lasts is logged */
+  /** How often a state that lasts is logged: a failure, a running copy */
   private static final Duration              LOG_PERIOD                          = Duration.ofMinutes(5);
 
   /**
@@ -72,6 +70,32 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
    * underscore
    */
   private static final String                INITIALIZATION                      = "_initialization";
+
+  /** Entry of the _meta of a new index's mapping that holds its upgrade's state */
+  private static final String                UPGRADE_META_KEY                    = "indexUpgrade";
+
+  /** In the upgrade's state: the tasks of the copies asked of the search engine */
+  private static final String                COPY_TASKS_KEY                      = "copyTasks";
+
+  /**
+   * In the upgrade's state, set once the new index is ready to get the alias:
+   * whether the old index is then deleted
+   */
+  private static final String                DELETE_SOURCE_KEY                   = "deleteSource";
+
+  /**
+   * Entry of the _meta of an old index's mapping that holds the failed copies of
+   * each new index. Kept there since a new index is deleted at each failed copy
+   */
+  private static final String                FAILED_COPIES_META_KEY              = "indexUpgradeFailedCopies";
+
+  private static final int                   MAX_FAILED_COPIES                   = 3;
+
+  /** In the upgrade's state, with the previous one: the old index */
+  private static final String                SOURCE_KEY                          = "source";
+
+  /** Key of the failures that concern the search engine, and no index alias */
+  private static final String                SEARCH_ENGINE                       = "_search_engine";
 
   private int                                reindexBatchSize                    = REINDEXING_BATCH_SIZE_DEFAULT_VALUE;
 
@@ -90,15 +114,14 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
 
   private Integer                            requestSizeLimit                    = REQUEST_SIZE_LIMIT_DEFAULT;
 
+  /** Per index alias, the connectors whose index upgrade is pending */
   private Map<String, Set<String>>           indexUpgrading                      = new HashMap<>();
 
-  /** Per index alias, the ES reindex requests already sent (see ReindexESType) */
-  private Map<String, Set<String>>           reindexedIndexes                    = new HashMap<>();
-
-  /** Index aliases whose new index was already (re)created for the upgrade */
-  private Set<String>                        upgradeInitializedAliases           = new HashSet<>();
-
-  private ExecutorService                    executors                           = Executors.newCachedThreadPool();
+  /**
+   * Old indexes of finished upgrades whose deletion failed, tried again, with
+   * the new index of each
+   */
+  private Map<String, String>                oldIndexesToDelete                  = new HashMap<>();
 
   private String                             esVersion;
 
@@ -116,18 +139,18 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
 
   /**
    * Connectors whose initialization requests succeeded, so that a new try of a
-   * failed initialization neither sends them nor submits their reindex again
+   * failed initialization doesn't send them again
    */
   private Set<String>                        initializedConnectors               = new HashSet<>();
 
-  /**
-   * New indexes of an upgrade this processor asked to create: a later try goes
-   * on with them, whatever the answer to that request was
-   */
-  private Set<String>                        requestedIndexes                    = new HashSet<>();
+  /** Connectors whose entities this server has queued for their index upgrade */
+  private Set<String>                        queuedConnectors                    = new HashSet<>();
 
-  /** New indexes of an upgrade left to another server, each logged once */
-  private Set<String>                        awaitedIndexes                      = new HashSet<>();
+  /** Per index alias with a running copy, when it was last logged */
+  private Map<String, Long>                  loggedCopies                        = new HashMap<>();
+
+  /** Set once the queue waiting for an upgrade is logged, until it goes on */
+  private boolean                            queueWaitLogged                     = false;
 
   /** Old indexes of an upgrade found not loaded, and since when */
   private Map<String, Long>                  redIndexes                          = new HashMap<>();
@@ -202,18 +225,20 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
    * make sure the queue is processed by only one thread at a time, since the
    * indexing queue does not support multi-thread processing for the moment.
    * While the initialization hasn't succeeded, it's tried again first, and the
-   * queue waits as long as it fails.
+   * queue waits as long as it fails. While an index is upgraded, each processing
+   * moves the upgrade one step forward, and the queue waits.
    */
   @Override
   public synchronized void process() {
     if (!this.initialized) {
-      initialize(false);
+      initialize();
       if (!this.initialized) {
         LOG.debug("Skip ES queue processing until service is properly initialized");
         return;
       }
     }
     this.interrupted = false;
+    upgradeIndexes();
     try {
       // Loop until the number of data retrieved from indexing queue is less
       // than
@@ -255,9 +280,13 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
   private int processBulk() {
     // Choose operation to delete from Queue one by one instead
     if (isUpgradeInProgress()) {
-      LOG.info("Migration of indexes is in progress, indexation is suspended until migration finishes");
+      if (!queueWaitLogged) {
+        queueWaitLogged = true;
+        LOG.info("The indexing queue waits while the indexes of the aliases {} are upgraded", indexUpgrading.keySet());
+      }
       return 0;
     }
+    queueWaitLogged = false;
 
     Map<OperationType, Map<String, List<IndexingOperation>>> indexingQueueSorted = new EnumMap<>(OperationType.class);
     List<IndexingOperation> indexingOperations;
@@ -280,6 +309,10 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
     }
 
     processInit(indexingQueueSorted);
+    if (isUpgradeInProgress()) {
+      // An index to upgrade has been found: the operations stay in the queue
+      return 0;
+    }
     processDeleteAll(indexingQueueSorted);
     Set<IndexingOperation> operationsToRequeue = new LinkedHashSet<>();
     processCUD(indexingQueueSorted, operationsToRequeue);
@@ -545,11 +578,14 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
     if (indexingQueueSorted.containsKey(OperationType.INIT)) {
       aliasesByIndex = null;
       for (String entityIndex : indexingQueueSorted.get(OperationType.INIT).keySet()) {
-        IndexingServiceConnector connector = getConnectors().get(entityIndex);
+        ElasticIndexingServiceConnector connector = (ElasticIndexingServiceConnector) getConnectors().get(entityIndex);
         if (isInterrupted() || connector == null) {
           return;
         }
-        sendInitRequests(connector, false);
+        detectUpgrade(entityIndex, connector);
+        if (!isIndexUpgrading(connector.getIndexAlias())) {
+          sendInitRequests(connector);
+        }
       }
       indexingQueueSorted.remove(OperationType.INIT);
     }
@@ -618,41 +654,68 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
   }
 
   /**
-   * Reindex all the entities of the given entity type.
+   * Reindex all the entities of the given entity type. The removal of the whole
+   * index is queued before the entities are listed, so that an entity created
+   * during the listing is indexed after it. A listing that fails leaves nothing
+   * queued: a connector that can't list its entities leaves its index as it is.
    *
    * @param index Entity type of the entities to reindex
+   * @return false when interrupted before every entity was queued
    */
   @ExoTransactional
-  private void reindexAllByEntityIndex(String index) {
+  private boolean reindexAllByEntityIndex(String index) {
     long startTime = System.currentTimeMillis();
     IndexingServiceConnector connector = getConnectors().get(index);
-    if(connector != null) {
-
-      // 1- Delete all documents in ES (and purge the indexing queue)
-      indexingOperationDAO.create(new IndexingOperation(null, index, OperationType.DELETE_ALL));
+    if (connector != null) {
       int offset = 0;
       int numberIndexed;
-      do {
-        if (isInterrupted()) {
-          return;
-        }
-        // 2- Get all the documents ID
-        List<String> ids = connector.getAllIds(offset, reindexBatchSize);
-        if (ids == null) {
-          numberIndexed = 0;
-        } else {
-          List<IndexingOperation> operations = new ArrayList<>(ids.size());
-          for (String id : ids) {
-            operations.add(new IndexingOperation(id, index, OperationType.CREATE));
+      try {
+        // 1- Delete all documents in ES (and purge the indexing queue)
+        indexingOperationDAO.create(new IndexingOperation(null, index, OperationType.DELETE_ALL));
+        do {
+          if (isInterrupted()) {
+            return false;
           }
-          // 3- Inject as a CUD operation
-          indexingOperationDAO.createAll(operations);
-          numberIndexed = ids.size();
-          offset += reindexBatchSize;
-        }
-      } while (numberIndexed == reindexBatchSize);
+          // 2- Get the documents ID, page by page
+          List<String> ids = connector.getAllIds(offset, reindexBatchSize);
+          if (ids == null) {
+            numberIndexed = 0;
+          } else {
+            List<IndexingOperation> operations = new ArrayList<>(ids.size());
+            for (String id : ids) {
+              operations.add(new IndexingOperation(id, index, OperationType.CREATE));
+            }
+            // 3- Inject as a CUD operation
+            indexingOperationDAO.createAll(operations);
+            flushAndClear();
+            numberIndexed = ids.size();
+            offset += reindexBatchSize;
+          }
+        } while (numberIndexed == reindexBatchSize);
+      } catch (RuntimeException e) {
+        // The transaction of a method that throws is committed unless marked
+        rollbackOnly();
+        throw e;
+      }
       // 4- log in Audit Trail
       auditTrail.audit(ElasticIndexingAuditTrail.REINDEX_ALL, null, index, null, null, (System.currentTimeMillis() - startTime));
+    }
+    return true;
+  }
+
+  /** Writes the queued operations, and keeps none of them in memory */
+  private void flushAndClear() {
+    EntityManager entityManager = entityManagerService.getEntityManager();
+    if (entityManager != null && entityManager.getTransaction().isActive()) {
+      entityManager.flush();
+      entityManager.clear();
+    }
+  }
+
+  private void rollbackOnly() {
+    EntityManager entityManager = entityManagerService.getEntityManager();
+    if (entityManager != null && entityManager.getTransaction().isActive()) {
+      entityManager.getTransaction().setRollbackOnly();
     }
   }
 
@@ -698,102 +761,39 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
   }
 
   /**
-   * @param indexingServiceConnector the connector to initialize
-   * @param starting true while the server starts: only then is a new index
-   *          without its alias taken for an interrupted upgrade and created again.
-   *          Later, another running server may be filling it
-   * @return false when the upgrade of the index is left to another server, or
-   *         waits for the old index to be loaded
+   * Creates in the search engine what a connector whose index isn't to upgrade
+   * needs
+   *
+   * @param connector the connector to initialize
    */
-  private boolean sendInitRequests(IndexingServiceConnector indexingServiceConnector, boolean starting) {
-    ElasticIndexingServiceConnector connector = (ElasticIndexingServiceConnector) indexingServiceConnector;
-
+  private void sendInitRequests(ElasticIndexingServiceConnector connector) {
     String indexAlias = connector.getIndexAlias();
     String index = connector.getCurrentIndex();
-    String previousIndex = connector.getPreviousIndex();
-
-    if (indexUpgrading.containsKey(indexAlias)) {
-      // Several connectors can share the same alias: the new index must be
-      // (re)created once per alias, otherwise the second connector would see
-      // the index just created by the first one, treat the upgrade as
-      // interrupted and delete it while its reindex is running
-      boolean firstConnectorOfAlias;
-      synchronized (indexUpgrading) {
-        firstConnectorOfAlias = !upgradeInitializedAliases.contains(indexAlias);
-      }
-      if (firstConnectorOfAlias) {
-        boolean newIndexExists = elasticIndexingClient.sendIsIndexExistsRequest(index);
-        if (newIndexExists && !starting && !requestedIndexes.contains(index)) {
-          if (awaitedIndexes.add(index)) {
-            LOG.warn("The ES index {} exists without its alias {}: another server fills it, or its upgrade was interrupted. The indexing queue waits for this alias. If no server is upgrading this index, restart one to do it again",
-                     index,
-                     indexAlias);
-          }
-          return false;
-        }
-
-        if (isAwaitingOldIndex(previousIndex)) {
-          return false;
-        }
-
-        // If the upgrade is incomplete (should point the alias on previous index)
-        boolean aliasExistsOnPreviousIndex = elasticIndexingClient.sendGetIndexAliasesRequest(previousIndex).contains(indexAlias);
-        if (!aliasExistsOnPreviousIndex) {
-          boolean aliasExistsOnCurrentIndex = newIndexExists && elasticIndexingClient.sendGetIndexAliasesRequest(index).contains(indexAlias);
-          // If the alias points to the new index, point it again to the previous one, else add new alias to previous
-          elasticIndexingClient.sendCreateIndexAliasRequest(previousIndex, aliasExistsOnCurrentIndex ? index : null, indexAlias);
-        }
-
-        if (newIndexExists && starting) {
-          // Upgrade was interrupted, so remove it and upgrade again
-          LOG.warn("ES index upgrade '{}' was interrupted, the new index {} will be recreated", previousIndex, index);
-          elasticIndexingClient.sendDeleteIndexRequest(index);
-        }
-        // Send request to create index
-        requestedIndexes.add(index);
-        elasticIndexingClient.sendCreateIndexRequest(index,
-                                                     elasticContentRequestBuilder.getCreateIndexRequestContent(connector),
-                                                     connector.getMapping());
-        // Marked once the index is there, so that a new try after a failure
-        // creates it before it submits any reindex
-        synchronized (indexUpgrading) {
-          upgradeInitializedAliases.add(indexAlias);
-        }
-      }
-      if (connector.isNeedIngestPipeline()) {
-        elasticIndexingClient.sendCreateAttachmentPipelineRequest(index, connector.getPipelineName(), connector.getAttachmentProcessor());
-      }
-
-      // Init reindex. Once the reindex finished, the index alias will be updated to new index
-      executors.submit(new ReindexESType(ExoContainerContext.getCurrentContainer(), connector));
-    } else {
-      boolean useAlias = true;
-      if (index == null) {
-        index = indexAlias;
-        useAlias = false;
-      }
-
-      // Send request to create index
-      elasticIndexingClient.sendCreateIndexRequest(index,
-                                                   elasticContentRequestBuilder.getCreateIndexRequestContent(connector),
-                                                   connector.getMapping());
-      // Set whenever it's missing, not only by the try that creates the index:
-      // after a lost answer to its creation, or a failed alias request, a new
-      // try finds the index already there. A connector that declares no alias
-      // is served by the name of its index
-      if (useAlias && !index.equals(indexAlias)) {
-        setMissingAlias(index, indexAlias);
-      }
-
-      if (connector.isNeedIngestPipeline()) {
-        elasticIndexingClient.sendCreateAttachmentPipelineRequest(index,
-                connector.getPipelineName(),
-                connector.getAttachmentProcessor());
-      }
-      // Make sure that the migration is not executed twice on the same connector
-      connector.setPreviousIndex(null);
+    boolean useAlias = true;
+    if (index == null) {
+      index = indexAlias;
+      useAlias = false;
     }
-    return true;
+
+    // Send request to create index
+    elasticIndexingClient.sendCreateIndexRequest(index,
+                                                 elasticContentRequestBuilder.getCreateIndexRequestContent(connector),
+                                                 connector.getMapping());
+    // Set whenever it's missing, not only by the try that creates the index:
+    // after a lost answer to its creation, or a failed alias request, a new try
+    // finds the index already there. A connector that declares no alias is
+    // served by the name of its index
+    if (useAlias && !index.equals(indexAlias)) {
+      setMissingAlias(index, indexAlias);
+    }
+
+    if (connector.isNeedIngestPipeline()) {
+      elasticIndexingClient.sendCreateAttachmentPipelineRequest(index,
+              connector.getPipelineName(),
+              connector.getAttachmentProcessor());
+    }
+    // Make sure that the migration is not executed twice on the same connector
+    connector.setPreviousIndex(null);
   }
 
   /**
@@ -895,12 +895,12 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
 
   @Override
   public void start() {
-    initialize(true);
+    initialize();
   }
 
   @Override
   public void stop() {
-    executors.shutdownNow();
+    // Nothing to stop: index upgrades are run by the processing of the queue
   }
 
   public void setInitialized(boolean initialized) {
@@ -919,13 +919,12 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
 
   /**
    * Checks the search server and creates in it what the registered connectors
-   * need. A failure isn't final: {@link #process()} tries again, for the
-   * connectors left, those registered in the meantime included. Synchronized as
-   * {@link #process()}, so that two tries of this server never run together.
-   *
-   * @param starting true for the try made while the server starts
+   * need, the upgrade of an index excepted. A failure isn't final:
+   * {@link #process()} tries again, for the connectors left, those registered in
+   * the meantime included. Synchronized as {@link #process()}, so that two tries
+   * of this server never run together.
    */
-  private synchronized void initialize(boolean starting) {
+  private synchronized void initialize() {
     try {
       String version = elasticIndexingClient.sendGetESVersion();
       if (!versionMismatchLogged && (version == null || !version.startsWith(this.esVersion + "."))) {
@@ -935,17 +934,11 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
       }
       // ES index and type need to be created for all registered connectors
       aliasesByIndex = null;
-      this.initialized = initConnectors(starting);
-      if (this.initialized) {
-        initializedConnectors.clear();
-        requestedIndexes.clear();
-        redIndexes.clear();
-        endedWaits.clear();
-        boolean failed = loggedFailures.remove(INITIALIZATION) != null;
-        if (failed || !awaitedIndexes.isEmpty()) {
-          awaitedIndexes.clear();
-          LOG.info("ES connectors initialized");
-        }
+      initConnectors();
+      this.initialized = true;
+      initializedConnectors.clear();
+      if (loggedFailures.remove(INITIALIZATION) != null) {
+        LOG.info("ES connectors initialized");
       }
     } catch (Exception e) {
       if (isLogDue(INITIALIZATION, e.toString())) {
@@ -957,7 +950,8 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
   }
 
   /**
-   * @param key what fails: an index alias, or {@link #INITIALIZATION}
+   * @param key what fails: an index alias, {@link #SEARCH_ENGINE} or
+   *          {@link #INITIALIZATION}
    * @param failure what keeps it from going on
    * @return true when this failure hasn't been logged for this key since its
    *         last success, or not during the last period
@@ -969,68 +963,509 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
     return logged.putIfAbsent(failure, now) == null;
   }
 
-  /**
-   * @param starting true for the try made while the server starts
-   * @return true when every connector is initialized, false when the upgrade of
-   *         an index is left to another server or waits for its old index
-   */
-  private boolean initConnectors(boolean starting) {
-    for (Map.Entry<String, IndexingServiceConnector> entry: getConnectors().entrySet()) {
-      if (initializedConnectors.contains(entry.getKey())) {
-        continue;
-      }
-      ElasticIndexingServiceConnector connector = (ElasticIndexingServiceConnector) entry.getValue();
-      String previousIndex = connector.getPreviousIndex();
-      String index = connector.getCurrentIndex();
-      String indexAlias = connector.getIndexAlias();
-
-      boolean needsUpgrade = false;
-      if (StringUtils.isNotBlank(previousIndex)) {
-        if (connector.getPreviousIndices() != null) {
-          previousIndex = connector.getPreviousIndices()
-                                   .stream()
-                                   .filter(i -> elasticIndexingClient.sendIsIndexExistsRequest(i))
-                                   .findFirst()
-                                   .orElse(previousIndex);
-          connector.setPreviousIndex(previousIndex);
-        }
-        // Need to check the upgrade status (incomplete/ not run == new index doesn't exist or indexAlias is not added to new index)
-        needsUpgrade = elasticIndexingClient.sendIsIndexExistsRequest(previousIndex)
-                && (!elasticIndexingClient.sendIsIndexExistsRequest(index)
-                || !elasticIndexingClient.sendGetIndexAliasesRequest(index).contains(indexAlias));
-      }
-
-      synchronized (indexUpgrading) {
-        if (needsUpgrade) {
-          indexUpgrading.computeIfAbsent(indexAlias, k -> new HashSet<>()).add(entry.getKey());
-        } else if (markConnectorUpgraded(indexAlias, entry.getKey())) {
-          // Marked by an earlier try that failed: another server has done this
-          // upgrade in the meantime
-          removeUpgradedAlias(indexAlias);
-        }
-      }
-    }
-    boolean allInitialized = true;
+  private void initConnectors() {
     for (Map.Entry<String, IndexingServiceConnector> entry : getConnectors().entrySet()) {
       if (!initializedConnectors.contains(entry.getKey())) {
-        if (sendInitRequests(entry.getValue(), starting)) {
-          initializedConnectors.add(entry.getKey());
-        } else {
-          allInitialized = false;
-        }
+        detectUpgrade(entry.getKey(), (ElasticIndexingServiceConnector) entry.getValue());
       }
     }
-    return allInitialized;
+    for (Map.Entry<String, IndexingServiceConnector> entry : getConnectors().entrySet()) {
+      ElasticIndexingServiceConnector connector = (ElasticIndexingServiceConnector) entry.getValue();
+      // The connectors of an alias to upgrade are left to the upgrade
+      if (!initializedConnectors.contains(entry.getKey()) && !isIndexUpgrading(connector.getIndexAlias())) {
+        sendInitRequests(connector);
+        initializedConnectors.add(entry.getKey());
+      }
+    }
   }
 
   /**
-   * Replaces the executor used to run the index upgrades. Meant for tests, to
-   * run {@link ReindexESType} synchronously.
-   *
-   * @param executors the executor to use
+   * Marks the upgrade of the connector's index as pending when one of its
+   * previous indexes exists and its current one doesn't have the alias. Among
+   * the previous indexes, the one that has the alias is upgraded, else the
+   * first: an upgrade that didn't end leaves a newer index without the alias and
+   * with a part of the documents only. Nothing is changed in the search engine:
+   * the processing of the queue does the upgrade.
    */
-  public void setExecutors(ExecutorService executors) {
-    this.executors = executors;
+  private void detectUpgrade(String connectorName, ElasticIndexingServiceConnector connector) {
+    String previousIndex = connector.getPreviousIndex();
+    String index = connector.getCurrentIndex();
+    String indexAlias = connector.getIndexAlias();
+
+    boolean needsUpgrade = false;
+    List<String> leftIndexes = Collections.emptyList();
+    if (StringUtils.isNotBlank(previousIndex)) {
+      if (connector.getPreviousIndices() != null) {
+        List<String> existing = connector.getPreviousIndices()
+                                         .stream()
+                                         .filter(elasticIndexingClient::sendIsIndexExistsRequest)
+                                         .toList();
+        List<String> aliased = existing.stream().filter(i -> hasAlias(i, indexAlias)).toList();
+        if (!existing.isEmpty()) {
+          previousIndex = aliased.isEmpty() ? existing.get(0) : aliased.get(0);
+        }
+        String upgraded = previousIndex;
+        leftIndexes = existing.stream().filter(i -> !i.equals(upgraded) && !aliased.contains(i)).toList();
+        connector.setPreviousIndex(previousIndex);
+      }
+      // Need to check the upgrade status (incomplete/ not run == new index doesn't exist or indexAlias is not added to new index)
+      if (elasticIndexingClient.sendIsIndexExistsRequest(previousIndex)) {
+        needsUpgrade = !elasticIndexingClient.sendIsIndexExistsRequest(index) || !hasAlias(index, indexAlias);
+        if (!needsUpgrade) {
+          markLeftOldIndex(index);
+        }
+      }
+    }
+
+    if (needsUpgrade) {
+      synchronized (indexUpgrading) {
+        if (!indexUpgrading.containsKey(indexAlias)) {
+          LOG.info("Index {} has to be upgraded to {}", previousIndex, index);
+          if (!leftIndexes.isEmpty()) {
+            LOG.info("The indexes {} exist without the alias {}: they are neither copied nor removed", leftIndexes, indexAlias);
+          }
+        }
+        indexUpgrading.computeIfAbsent(indexAlias, k -> new HashSet<>()).add(connectorName);
+      }
+    }
+  }
+
+  /**
+   * Marks for removal the old index that a finished upgrade has left, when the
+   * server that had to remove it stopped or couldn't. The state of the upgrade
+   * names it: another old index, which the upgrade didn't copy, is left
+   */
+  private void markLeftOldIndex(String index) {
+    Map<?, ?> state = getMetaEntry(index, UPGRADE_META_KEY);
+    if (Boolean.TRUE.equals(state.get(DELETE_SOURCE_KEY)) && state.get(SOURCE_KEY) instanceof String source) {
+      oldIndexesToDelete.put(source, index);
+    }
+  }
+
+  /**
+   * Moves each pending index upgrade one step forward, without waiting for the
+   * search engine to end a copy. The state of an upgrade is read from the search
+   * engine, so that any server goes on with it.
+   */
+  private void upgradeIndexes() {
+    if (!isUpgradeInProgress() && oldIndexesToDelete.isEmpty()) {
+      return;
+    }
+    if (!oldIndexesToDelete.isEmpty() && isSearchServerReady()) {
+      Map.copyOf(oldIndexesToDelete).forEach(this::deleteOldIndex);
+    }
+    List<String> indexAliases;
+    synchronized (indexUpgrading) {
+      indexAliases = new ArrayList<>(indexUpgrading.keySet());
+    }
+    for (String indexAlias : indexAliases) {
+      // Asked for each alias: a pass over several of them can outlast a restart
+      // of the search server
+      if (!isSearchServerReady()) {
+        return;
+      }
+      ElasticIndexingServiceConnector connector = getUpgradingConnector(indexAlias);
+      try {
+        upgradeIndex(indexAlias, connector);
+      } catch (Exception e) {
+        if (isLogDue(indexAlias, e.toString())) {
+          LOG.error("Error while upgrading index {} to {}, alias {}. It's tried again, and the indexing queue waits",
+                    connector.getPreviousIndex(),
+                    connector.getCurrentIndex(),
+                    indexAlias,
+                    e);
+        } else {
+          LOG.debug("Error while upgrading the index of alias {}, it's tried again", indexAlias, e);
+        }
+      }
+    }
+  }
+
+  /**
+   * @return true when the search server knows its indexes: one that has just
+   *         started says of an existing index that there is none until its
+   *         cluster is formed, and the question of its version fails then
+   */
+  private boolean isSearchServerReady() {
+    try {
+      elasticIndexingClient.sendGetESVersion();
+      loggedFailures.remove(SEARCH_ENGINE);
+      return true;
+    } catch (Exception e) {
+      if (isLogDue(SEARCH_ENGINE, e.toString())) {
+        LOG.warn("The index upgrades wait for the search server: {}", e.getMessage());
+      }
+      return false;
+    }
+  }
+
+  private ElasticIndexingServiceConnector getUpgradingConnector(String indexAlias) {
+    String connectorName;
+    synchronized (indexUpgrading) {
+      connectorName = indexUpgrading.get(indexAlias).iterator().next();
+    }
+    return (ElasticIndexingServiceConnector) getConnectors().get(connectorName);
+  }
+
+  private void upgradeIndex(String indexAlias, ElasticIndexingServiceConnector connector) {
+    String index = connector.getCurrentIndex();
+    String previousIndex = connector.getPreviousIndex();
+
+    boolean indexExists = elasticIndexingClient.sendIsIndexExistsRequest(index);
+    if (indexExists && hasAlias(index, indexAlias)) {
+      // The alias has been switched, by this server or by another one
+      finishUpgrade(indexAlias, index, previousIndex);
+    } else if (indexExists && getMetaEntry(index, UPGRADE_META_KEY).get(DELETE_SOURCE_KEY) instanceof Boolean) {
+      // Ready for the alias, whatever became of the old index since
+      switchAlias(indexAlias, index, previousIndex);
+    } else if (isIndexGone(previousIndex)) {
+      // Nothing left to copy
+      createUpgradedIndex(connector, index);
+      fillAndSwitchAlias(indexAlias, index, previousIndex, false);
+    } else if (!indexExists) {
+      startCopy(indexAlias, connector, index, previousIndex);
+    } else {
+      followCopy(indexAlias, index, previousIndex);
+    }
+  }
+
+  /**
+   * Asked twice: a search server that restarts says that an index doesn't exist,
+   * and it's believed only once it says that it knows its indexes
+   */
+  private boolean isIndexGone(String index) {
+    if (elasticIndexingClient.sendIsIndexExistsRequest(index)) {
+      return false;
+    }
+    elasticIndexingClient.sendGetESVersion();
+    return !elasticIndexingClient.sendIsIndexExistsRequest(index);
+  }
+
+  private void startCopy(String indexAlias,
+                         ElasticIndexingServiceConnector connector,
+                         String index,
+                         String previousIndex) {
+    // A copy from an index not loaded yet would be refused
+    if (isAwaitingOldIndex(previousIndex)) {
+      return;
+    }
+    // The search goes on through the alias of the old index during the copy
+    if (!hasAlias(previousIndex, indexAlias)) {
+      elasticIndexingClient.sendCreateIndexAliasRequest(previousIndex, null, indexAlias);
+    }
+    if (!createUpgradedIndex(connector, index)) {
+      // Created in the meantime: its state is read at the next processing
+      return;
+    }
+    // Written before any copy: a search engine that refuses it gets no copy
+    // that couldn't be followed
+    elasticIndexingClient.sendPutIndexMetaRequest(index, UPGRADE_META_KEY, Map.of(COPY_TASKS_KEY, List.of()));
+
+    // The search engine copies the whole index: once per pipeline, whatever the
+    // number of connectors sharing the alias
+    Set<String> pipelines = new LinkedHashSet<>();
+    getConnectorsOfAlias(indexAlias).forEach(c -> pipelines.add(c.getReindexPipelineName()));
+    List<String> tasks = new ArrayList<>();
+    for (String pipeline : pipelines) {
+      tasks.add(elasticIndexingClient.sendReindexTypeRequest(index, previousIndex, pipeline));
+    }
+    // An index deleted under the copy is created again by its next write,
+    // without mapping: the state written above is gone, and the copy isn't
+    // recorded there, so that the index is created again once it has ended
+    if (!getMetaEntry(index, UPGRADE_META_KEY).containsKey(COPY_TASKS_KEY)) {
+      return;
+    }
+    elasticIndexingClient.sendPutIndexMetaRequest(index, UPGRADE_META_KEY, Map.of(COPY_TASKS_KEY, tasks));
+    loggedFailures.remove(indexAlias);
+    loggedCopies.put(indexAlias, nanoTime.getAsLong());
+    LOG.info("Copy of index {} into {} started, tasks {}", previousIndex, index, tasks);
+  }
+
+  /**
+   * Creates the new index of an upgrade, when it doesn't exist, and the ingest
+   * pipelines of its connectors
+   *
+   * @return true when this call created the index
+   */
+  private boolean createUpgradedIndex(ElasticIndexingServiceConnector connector, String index) {
+    String settings = elasticContentRequestBuilder.getCreateIndexRequestContent(connector);
+    boolean created = elasticIndexingClient.sendCreateIndexRequest(index, settings, connector.getMapping());
+    for (ElasticIndexingServiceConnector aliasConnector : getConnectorsOfAlias(connector.getIndexAlias())) {
+      if (aliasConnector.isNeedIngestPipeline()) {
+        elasticIndexingClient.sendCreateAttachmentPipelineRequest(index,
+                                                                  aliasConnector.getPipelineName(),
+                                                                  aliasConnector.getAttachmentProcessor());
+      }
+    }
+    return created;
+  }
+
+  private void followCopy(String indexAlias, String index, String previousIndex) {
+    Map<?, ?> state = getMetaEntry(index, UPGRADE_META_KEY);
+    List<String> tasks = state.get(COPY_TASKS_KEY) instanceof List<?> list ? list.stream().map(String::valueOf).toList()
+                                                                           : Collections.emptyList();
+    if (tasks.isEmpty()) {
+      followUnrecordedCopy(indexAlias, index, previousIndex, state.containsKey(COPY_TASKS_KEY));
+      return;
+    }
+    String failure = null;
+    for (String task : tasks) {
+      ReindexTask copy = elasticIndexingClient.sendGetTaskRequest(task);
+      if (!copy.completed()) {
+        if (isCopyLogDue(indexAlias)) {
+          LOG.info("Copy of index {} into {} runs, task {}: {} documents created out of {}",
+                   previousIndex,
+                   index,
+                   task,
+                   copy.created(),
+                   copy.total());
+        }
+        return;
+      }
+      if (copy.failure() != null) {
+        failure = copy.failure();
+      }
+    }
+    loggedCopies.remove(indexAlias);
+    if (failure == null) {
+      fillAndSwitchAlias(indexAlias, index, previousIndex, true);
+    } else if (elasticIndexingClient.sendIsIndexRedRequest(index)) {
+      // Not counted while no shard of the new index is placed: a disk short of
+      // space, a lost node, or an engine that restarted and still loads it
+      if (isLogDue(indexAlias, index)) {
+        LOG.warn("The copy of index {} into {} failed, and the search server hasn't placed the new index, its health is red. Check the free disk space of the search server. The upgrade, and the indexing queue with it, waits for the index, and the copy doesn't count as failed until then. If the disk has room, delete the index {}: the upgrade creates it again",
+                 previousIndex,
+                 index,
+                 index);
+      }
+    } else if (recordFailedCopy(previousIndex, index, String.join(",", tasks), failure) < MAX_FAILED_COPIES) {
+      elasticIndexingClient.sendDeleteIndexRequest(index);
+    } else {
+      fillAndSwitchAlias(indexAlias, index, previousIndex, false);
+    }
+  }
+
+  /**
+   * A new index without a recorded copy. A copy the search engine accepted can
+   * write into it all the same, when the server stopped or lost the answer
+   * before it recorded the task: that copy is followed, and no other is started
+   * beside it. Beside a copy of another index, it isn't followed: the new index
+   * is created again once no copy writes into it
+   *
+   * @param stateKept false when the index lost the state of its upgrade: the
+   *          copy created it again, without its mapping, or another index was
+   *          copied into it
+   */
+  private void followUnrecordedCopy(String indexAlias, String index, String previousIndex, boolean stateKept) {
+    RunningCopies running = elasticIndexingClient.sendGetRunningCopiesRequest(previousIndex, index);
+    if (running.ofSource().isEmpty() && running.others().isEmpty()) {
+      // Once an error is logged for this upgrade, this is its consequence
+      if (!loggedFailures.containsKey(indexAlias)) {
+        LOG.warn("The upgrade of index {} to {} was interrupted and no copy writes into the new index, it's created again",
+                 previousIndex,
+                 index);
+      }
+      elasticIndexingClient.sendDeleteIndexRequest(index);
+    } else if (stateKept && running.others().isEmpty()) {
+      // Read again, as the copies were listed since: an index deleted meanwhile
+      // is created again by the copy, without its mapping, and nothing is
+      // recorded there
+      if (!getMetaEntry(index, UPGRADE_META_KEY).containsKey(COPY_TASKS_KEY)) {
+        return;
+      }
+      elasticIndexingClient.sendPutIndexMetaRequest(index, UPGRADE_META_KEY, Map.of(COPY_TASKS_KEY, running.ofSource()));
+      loggedCopies.put(indexAlias, nanoTime.getAsLong());
+      LOG.info("A copy of index {} into {} runs already, tasks {}: the upgrade follows it",
+               previousIndex,
+               index,
+               running.ofSource());
+    } else {
+      // Without the state of its upgrade, the index is created again once no
+      // copy writes into it: the documents of another index can't be told apart
+      if (stateKept) {
+        elasticIndexingClient.sendPutIndexMetaRequest(index, UPGRADE_META_KEY, null);
+      }
+      if (isCopyLogDue(indexAlias)) {
+        LOG.warn("The upgrade can't follow the copies that write into index {}, tasks {} from the old index, {} from others: it's created again once they have ended",
+                 index,
+                 running.ofSource(),
+                 running.others());
+      }
+    }
+  }
+
+  /** @return true when the copy of this alias wasn't logged during the last period */
+  private boolean isCopyLogDue(String indexAlias) {
+    long now = nanoTime.getAsLong();
+    Long logged = loggedCopies.get(indexAlias);
+    if (logged != null && now - logged < LOG_PERIOD.toNanos()) {
+      return false;
+    }
+    loggedCopies.put(indexAlias, now);
+    return true;
+  }
+
+  /**
+   * @param attempt identifies the failed copy, so that it's counted once
+   * @return the number of failed copies of the old index into the new one
+   */
+  private int recordFailedCopy(String previousIndex, String index, String attempt, String failure) {
+    Map<Object, Object> failedCopies = new HashMap<>(getMetaEntry(previousIndex, FAILED_COPIES_META_KEY));
+    List<Object> attempts = failedCopies.get(index) instanceof List<?> list ? new ArrayList<>(list) : new ArrayList<>();
+    if (!attempts.contains(attempt)) {
+      attempts.add(attempt);
+      failedCopies.put(index, attempts);
+      elasticIndexingClient.sendPutIndexMetaRequest(previousIndex, FAILED_COPIES_META_KEY, failedCopies);
+      LOG.warn("Copy {} of {} of index {} into {} failed: {}",
+               attempts.size(),
+               MAX_FAILED_COPIES,
+               previousIndex,
+               index,
+               failure);
+    }
+    return attempts.size();
+  }
+
+  /**
+   * Queues the indexing from the database of the connectors that need it, then
+   * gives the alias to the new index.
+   *
+   * The connectors of one alias share reindexOnUpgrade: the removal that one
+   * queues empties their shared index.
+   *
+   * @param copied false when the old index isn't copied: every entity is then
+   *          indexed again from the database
+   */
+  private void fillAndSwitchAlias(String indexAlias, String index, String previousIndex, boolean copied) {
+    List<String> unlisted = new ArrayList<>();
+    for (ElasticIndexingServiceConnector connector : getConnectorsOfAlias(indexAlias)) {
+      String connectorName = connector.getConnectorName();
+      if (copied && !connector.isReindexOnUpgrade() || queuedConnectors.contains(connectorName)) {
+        continue;
+      }
+      try {
+        if (!reindexAllByEntityIndex(connectorName)) {
+          // Interrupted: done again at the next processing
+          return;
+        }
+        // Queued once by this server, however many times what follows fails
+        queuedConnectors.add(connectorName);
+      } catch (UnsupportedOperationException e) {
+        unlisted.add(connectorName);
+      }
+    }
+    // Without a whole copy, only the old index holds the documents of a
+    // connector that can't list its entities
+    boolean deleteSource = copied || unlisted.isEmpty();
+    // Once written, a failed switch is tried again without indexing again
+    elasticIndexingClient.sendPutIndexMetaRequest(index,
+                                                  UPGRADE_META_KEY,
+                                                  Map.of(DELETE_SOURCE_KEY, deleteSource, SOURCE_KEY, previousIndex));
+    if (!deleteSource && !elasticIndexingClient.sendIsIndexExistsRequest(previousIndex)) {
+      LOG.error("Index {} doesn't exist and the connectors {} can't list their entities: index {} has none of their documents,"
+          + " which can't be indexed again",
+                previousIndex,
+                unlisted,
+                index);
+    } else if (!deleteSource) {
+      LOG.error("Index {} isn't fully copied into {} and the connectors {} can't list their entities. The index {} isn't removed:"
+          + " the documents left in it aren't found until they're copied into {}",
+                previousIndex,
+                index,
+                unlisted,
+                previousIndex,
+                index);
+    } else if (!copied) {
+      LOG.warn("Index {} isn't copied into {}: the entities are indexed again from eXo database", previousIndex, index);
+    } else if (!unlisted.isEmpty()) {
+      LOG.warn("Connectors {} can't list their entities: they are only copied from index {}", unlisted, previousIndex);
+    }
+    switchAlias(indexAlias, index, previousIndex);
+  }
+
+  private void switchAlias(String indexAlias, String index, String previousIndex) {
+    boolean onPreviousIndex = elasticIndexingClient.sendIsIndexExistsRequest(previousIndex)
+        && hasAlias(previousIndex, indexAlias);
+    elasticIndexingClient.sendCreateIndexAliasRequest(index, onPreviousIndex ? previousIndex : null, indexAlias);
+    finishUpgrade(indexAlias, index, previousIndex);
+  }
+
+  private void finishUpgrade(String indexAlias, String index, String previousIndex) {
+    Map<?, ?> state = getMetaEntry(index, UPGRADE_META_KEY);
+    LOG.info("Upgrade of index alias {} finished, it refers to index {}", indexAlias, index);
+    getConnectorsOfAlias(indexAlias).forEach(c -> queuedConnectors.remove(c.getConnectorName()));
+    synchronized (indexUpgrading) {
+      indexUpgrading.remove(indexAlias);
+      if (indexUpgrading.isEmpty()) {
+        LOG.info("ES indexes migration finished (except indexes that will be reindexed from DB)");
+      }
+    }
+    loggedFailures.remove(indexAlias);
+    loggedCopies.remove(indexAlias);
+    redIndexes.remove(previousIndex);
+    endedWaits.remove(previousIndex);
+    if (Boolean.TRUE.equals(state.get(DELETE_SOURCE_KEY))) {
+      deleteOldIndex(previousIndex, index);
+    } else if (!state.isEmpty()) {
+      removeUpgradeState(index);
+    }
+  }
+
+  /**
+   * Removes the old index of a finished upgrade, then the state of that upgrade.
+   * The state stays as long as the old index does, for any server to remove it.
+   * An old index that has an alias is in use: it stays, and the state goes, so
+   * that a server that starts upgrades from it again rather than take the alias
+   * back
+   */
+  private void deleteOldIndex(String oldIndex, String index) {
+    try {
+      if (elasticIndexingClient.sendIsIndexExistsRequest(oldIndex)) {
+        Set<String> aliases = elasticIndexingClient.sendGetIndexAliasesRequest(oldIndex);
+        if (aliases.isEmpty()) {
+          elasticIndexingClient.sendDeleteIndexRequest(oldIndex);
+          LOG.info("Old index {} removed", oldIndex);
+        } else {
+          LOG.warn("The old index {} isn't removed: it has the aliases {}", oldIndex, aliases);
+        }
+      }
+      oldIndexesToDelete.remove(oldIndex);
+    } catch (Exception e) {
+      if (oldIndexesToDelete.put(oldIndex, index) == null) {
+        LOG.warn("Can't remove the old index {}, it's tried again", oldIndex, e);
+      }
+      return;
+    }
+    removeUpgradeState(index);
+  }
+
+  /**
+   * Removed last: left there, the state would give the alias back to the new
+   * index at once if the alias were moved to the old one again
+   */
+  private void removeUpgradeState(String index) {
+    try {
+      elasticIndexingClient.sendPutIndexMetaRequest(index, UPGRADE_META_KEY, null);
+    } catch (Exception e) {
+      LOG.warn("Can't remove the state of the finished upgrade from index {}", index, e);
+    }
+  }
+
+  private List<ElasticIndexingServiceConnector> getConnectorsOfAlias(String indexAlias) {
+    return getConnectors().values()
+                          .stream()
+                          .map(ElasticIndexingServiceConnector.class::cast)
+                          .filter(connector -> indexAlias.equals(connector.getIndexAlias()))
+                          .toList();
+  }
+
+  private boolean hasAlias(String index, String indexAlias) {
+    return elasticIndexingClient.sendGetIndexAliasesRequest(index).contains(indexAlias);
+  }
+
+  private Map<?, ?> getMetaEntry(String index, String key) {
+    return elasticIndexingClient.sendGetIndexMetaRequest(index).get(key) instanceof Map<?, ?> entry ? entry
+                                                                                                    : Collections.emptyMap();
   }
 
   /**
@@ -1043,119 +1478,6 @@ public class ElasticIndexingOperationProcessor extends IndexingOperationProcesso
   public boolean isIndexUpgrading(String indexAlias) {
     synchronized (indexUpgrading) {
       return indexUpgrading.containsKey(indexAlias);
-    }
-  }
-
-  /**
-   * Marks the upgrade of one connector as finished. Several connectors can
-   * share the same index alias (e.g. notes: pages + page versions), in which
-   * case the alias must be switched only once, after the last of them.
-   *
-   * @return true if no other connector of that alias is still upgrading
-   */
-  private boolean markConnectorUpgraded(String indexAlias, String connectorName) {
-    synchronized (indexUpgrading) {
-      Set<String> pendingConnectors = indexUpgrading.get(indexAlias);
-      if (pendingConnectors == null) {
-        return false;
-      }
-      pendingConnectors.remove(connectorName);
-      return pendingConnectors.isEmpty();
-    }
-  }
-
-  private void removeUpgradedAlias(String indexAlias) {
-    synchronized (indexUpgrading) {
-      indexUpgrading.remove(indexAlias);
-      reindexedIndexes.remove(indexAlias);
-      upgradeInitializedAliases.remove(indexAlias);
-      if (indexUpgrading.isEmpty()) {
-        LOG.info("ES indexes migration finished (except indexes that will be reindexed from DB)");
-      }
-    }
-  }
-
-  public class ReindexESType implements Runnable {
-
-    private ElasticIndexingServiceConnector indexingServiceConnector;
-
-    private ExoContainer exoContainer;
-
-    public ReindexESType(ExoContainer exoContainer, ElasticIndexingServiceConnector connector) {
-      this.exoContainer = exoContainer;
-      this.indexingServiceConnector = connector;
-    }
-
-    @Override
-    public void run() {
-      String indexAlias = indexingServiceConnector.getIndexAlias();
-      String connectorName = indexingServiceConnector.getConnectorName();
-      String currentIndex = indexingServiceConnector.getCurrentIndex();
-      String previousIndex = indexingServiceConnector.getPreviousIndex();
-      try {
-        LOG.info("Reindexing index alias {} from old index {} to new index {} for connector {}",
-                 indexAlias,
-                 previousIndex,
-                 currentIndex,
-                 connectorName);
-        try {
-          // The ES-side reindex copies the whole index: run it once per
-          // alias/pipeline, even when several connectors share the alias
-          String reindexKey = previousIndex + ">" + currentIndex + "|" + indexingServiceConnector.getReindexPipelineName();
-          boolean reindexRequested;
-          synchronized (indexUpgrading) {
-            reindexRequested = reindexedIndexes.computeIfAbsent(indexAlias, k -> new HashSet<>()).add(reindexKey);
-          }
-          if (reindexRequested) {
-            elasticIndexingClient.sendReindexTypeRequest(currentIndex,
-                                                         previousIndex,
-                                                         indexingServiceConnector.getReindexPipelineName());
-          } else {
-            LOG.info("ES reindex from {} to {} already requested by another connector of alias {}, skipping it for connector {}",
-                     previousIndex,
-                     currentIndex,
-                     indexAlias,
-                     connectorName);
-          }
-          if (indexingServiceConnector.isReindexOnUpgrade()) {
-            ExoContainerContext.setCurrentContainer(exoContainer);
-            reindexAllByEntityIndex(connectorName);
-          }
-          LOG.info("Reindexation finished for index alias {} from old index {} to new index {} for connector {}",
-                   indexAlias,
-                   previousIndex,
-                   currentIndex,
-                   connectorName);
-        } catch (Exception e) {
-          LOG.warn("Reindexation using pipeline error for index alias {} from old index {} to new index {}, for connector {}. The reindexation will proceed from eXo DB",
-                   indexAlias,
-                   previousIndex,
-                   currentIndex,
-                   connectorName,
-                   e);
-        }
-
-        // This algorithm should be thread safe
-        boolean lastConnectorOfAlias = markConnectorUpgraded(indexAlias, connectorName);
-        if (!lastConnectorOfAlias) {
-          LOG.info("The index {} has some types not completely migrated yet, the old index will be deleted after migration is finished",
-                   previousIndex);
-        } else {
-          LOG.info("Switching index alias {} from old index {} to new index {}", indexAlias, previousIndex, currentIndex);
-          elasticIndexingClient.sendCreateIndexAliasRequest(currentIndex, previousIndex, indexAlias);
-
-          LOG.info("Remove old index {}", previousIndex);
-          elasticIndexingClient.sendDeleteIndexRequest(previousIndex);
-        }
-      } catch (Exception e) {
-        LOG.error("An error occurred while upgrading index {} for connector {}", previousIndex, connectorName, e);
-      } finally {
-        // Release the slot of this connector even on failure, and drop the
-        // alias entry once no connector of that alias is pending anymore
-        if (markConnectorUpgraded(indexAlias, connectorName)) {
-          removeUpgradedAlias(indexAlias);
-        }
-      }
     }
   }
 }
