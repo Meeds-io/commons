@@ -21,8 +21,11 @@ package org.exoplatform.jpa.notifications.web.impl;
 import java.util.*;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.FlushModeType;
+import jakarta.persistence.PersistenceException;
 
 import org.hibernate.SessionFactory;
 import org.hibernate.stat.Statistics;
@@ -555,6 +558,193 @@ public class JPAWebNotificationStorageTest extends BaseNotificationTestCase {
 
     webNotificationStorage.saveAll(List.of(first));
     assertEquals(1, webNotificationStorage.get(new WebNotificationFilter("page-john"), 0, 10).size());
+  }
+
+  public void testSaveWritesTheParametersOfANewNotificationWithOneStatement() {
+    Statistics statistics = hibernateStatistics();
+    try {
+      statistics.clear();
+      webNotificationStorage.save(makeWebNotificationInfo("rows-john"));
+      // The ids of the notification and of the user row, their two inserts, and
+      // one insert for the parameters
+      assertEquals(5, statistics.getPrepareStatementCount());
+
+      statistics.clear();
+      webNotificationStorage.save(makeWebNotificationInfo("rows-mary").setOwnerParameter(fifteenParameters()));
+      assertEquals(5, statistics.getPrepareStatementCount());
+
+      statistics.clear();
+      webNotificationStorage.save(makeWebNotificationInfo("rows-mary").setOwnerParameter(new HashMap<>()));
+      assertEquals(4, statistics.getPrepareStatementCount());
+
+      statistics.clear();
+      webNotificationStorage.saveAll(Stream.of("rows-john", "rows-mary", "rows-demo")
+                                           .map(user -> makeWebNotificationInfo(user).setOwnerParameter(fifteenParameters()))
+                                           .toList());
+      assertEquals(15, statistics.getPrepareStatementCount());
+    } finally {
+      statistics.setStatisticsEnabled(false);
+    }
+  }
+
+  public void testSaveStoresEveryParameterWithAnIdOfTheSequence() {
+    Map<String, String> parameters = fifteenParameters();
+    NotificationInfo notification = makeWebNotificationInfo("rows-john").setOwnerParameter(parameters);
+    // Parameters refer to the notification row, so its ids are set apart from
+    // the ids of the user rows
+    long userRowId = nextValue("SEQ_NTF_WEB_USERS");
+    long notificationRowId = nextValue("SEQ_NTF_WEB_NOTIFS");
+    while (notificationRowId <= userRowId + 10) {
+      notificationRowId = nextValue("SEQ_NTF_WEB_NOTIFS");
+    }
+
+    long before = nextValue("SEQ_NTF_WEB_PARAMS");
+    webNotificationStorage.save(notification);
+    long after = nextValue("SEQ_NTF_WEB_PARAMS");
+
+    List<Object[]> rows = parameterRows(notification.getId());
+    assertEquals(new ArrayList<>(parameters.keySet()), rows.stream().map(row -> (String) row[1]).toList());
+    assertEquals(new ArrayList<>(parameters.values()), rows.stream().map(row -> (String) row[2]).toList());
+    // One value of the sequence for each row, in the order of the parameters
+    assertEquals(LongStream.range(before + 1, after).boxed().toList(), rows.stream().map(row -> (Long) row[0]).toList());
+  }
+
+  public void testSaveInsertsTheNotificationBeforeItsParametersWhateverTheFlushMode() {
+    Map<String, String> parameters = fifteenParameters();
+    NotificationInfo notification = makeWebNotificationInfo("flush-john").setOwnerParameter(parameters);
+
+    EntityManager entityManager = EntityManagerHolder.get();
+    // No automatic flush before a statement: the parameters would be written
+    // before the row they refer to
+    entityManager.setFlushMode(FlushModeType.COMMIT);
+    try {
+      webNotificationStorage.save(notification);
+    } finally {
+      entityManager.setFlushMode(FlushModeType.AUTO);
+    }
+
+    assertEquals(parameters.size(), parameterRows(notification.getId()).size());
+  }
+
+  public void testNewNotificationIsReadFromTheRowsOfItsParameters() {
+    Map<String, String> parameters = fifteenParameters();
+    NotificationInfo notification = makeWebNotificationInfo("rows-john").setOwnerParameter(new LinkedHashMap<>(parameters));
+    webNotificationStorage.save(notification);
+    List<Object[]> savedRows = parameterRows(notification.getId());
+
+    // The persistence context is kept, as for a request that reads what it has
+    // just saved
+    Map<String, String> read = webNotificationStorage.get(notification.getId()).getOwnerParameter();
+    parameters.forEach((name, value) -> assertEquals(name, Objects.toString(value, ""), read.get(name)));
+    assertEquals(notification.getId(),
+                 webNotificationStorage.getUnreadNotification(PluginTest.ID, "TheActivityId", "rows-john").getId());
+
+    // An update changes the rows instead of adding them again, and the row it
+    // adds takes an id of its own
+    NotificationInfo update = makeWebNotificationInfo("rows-john").setOwnerParameter(new LinkedHashMap<>(parameters));
+    update.setId(notification.getId());
+    update.with("quotes", "changed").with("added", "new");
+    webNotificationStorage.update(update, false);
+
+    List<Object[]> rows = parameterRows(notification.getId());
+    assertEquals(savedRows.size() + 1, rows.size());
+    assertEquals("added", rows.get(rows.size() - 1)[1]);
+    assertEquals("changed", webNotificationStorage.get(notification.getId()).getOwnerParameter().get("quotes"));
+  }
+
+  public void testSaveWritesNothingWhenAParameterIsRefused() {
+    List<Long> before = rowCounts();
+    Map<String, String> refused = new LinkedHashMap<>();
+    refused.put("activityId", "TheActivityId");
+    refused.put(null, "a parameter has a name");
+
+    assertThrows(PersistenceException.class,
+                 () -> webNotificationStorage.save(makeWebNotificationInfo("rows-john").setOwnerParameter(refused)));
+    assertEquals(before, rowCounts());
+
+    assertThrows(PersistenceException.class,
+                 () -> webNotificationStorage.saveAll(List.of(makeWebNotificationInfo("rows-mary"),
+                                                              makeWebNotificationInfo("rows-demo")
+                                                                                                  .setOwnerParameter(refused))));
+    assertEquals(before, rowCounts());
+  }
+
+  public void testANotificationOfARefusedPageIsSavedByTheNextPage() {
+    Map<String, String> parameters = fifteenParameters();
+    NotificationInfo notification = makeWebNotificationInfo("again-john").setOwnerParameter(parameters);
+    Map<String, String> refused = new LinkedHashMap<>();
+    refused.put(null, "value");
+    List<NotificationInfo> page = List.of(notification, makeWebNotificationInfo("again-mary").setOwnerParameter(refused));
+    List<Long> before = rowCounts();
+    assertThrows(PersistenceException.class, () -> webNotificationStorage.saveAll(page));
+    assertEquals(before, rowCounts());
+
+    webNotificationStorage.saveAll(List.of(notification));
+
+    assertEquals(List.of(before.get(0) + 1, before.get(1) + 1, before.get(2) + parameters.size()), rowCounts());
+    List<Object[]> rows = parameterRows(notification.getId());
+    assertEquals(new ArrayList<>(parameters.keySet()), rows.stream().map(row -> (String) row[1]).toList());
+    assertEquals(new ArrayList<>(parameters.values()), rows.stream().map(row -> (String) row[2]).toList());
+  }
+
+  public void testSaveWritesNothingWhenItsParametersCantBeRead() {
+    List<Long> before = rowCounts();
+    // A failure that the database doesn't see, so that nothing but the storage
+    // marks the transaction
+    Map<String, String> unreadable = new LinkedHashMap<>() {
+      @Override
+      public Set<Map.Entry<String, String>> entrySet() {
+        throw new IllegalStateException("The parameters can't be read");
+      }
+    };
+    unreadable.put("activityId", "TheActivityId");
+
+    assertThrows(IllegalStateException.class,
+                 () -> webNotificationStorage.save(makeWebNotificationInfo("rows-john").setOwnerParameter(unreadable)));
+    assertEquals(before, rowCounts());
+  }
+
+  /** Fifteen parameters, with each kind of value a notification holds */
+  private Map<String, String> fifteenParameters() {
+    Map<String, String> parameters = new LinkedHashMap<>();
+    parameters.put("activityId", "TheActivityId");
+    parameters.put("quotes", "it's a \"quoted\" value");
+    parameters.put("symbols", "a\\b %_ ? :name ;--");
+    parameters.put("fourBytes", "smile \uD83D\uDE00 and \u6F22\u5B57");
+    parameters.put("empty", "");
+    parameters.put("nothing", null);
+    // The ids of those who liked grow without limit
+    parameters.put("longValue", "x".repeat(200000));
+    for (int i = parameters.size(); i < 15; i++) {
+      parameters.put("param" + i, "value" + i);
+    }
+    return parameters;
+  }
+
+  private long nextValue(String sequence) {
+    return ((Number) EntityManagerHolder.get()
+                                        .createNativeQuery("CALL NEXT VALUE FOR " + sequence)
+                                        .getSingleResult()).longValue();
+  }
+
+  /** The id, name and value of each parameter row, in the order of the ids */
+  private List<Object[]> parameterRows(String notificationId) {
+    return EntityManagerHolder.get()
+                              .createQuery("SELECT p.id, p.name, p.value"
+                                  + " FROM NotificationsWebParamsEntity p, NotificationsWebUsersEntity u"
+                                  + " WHERE u.id = :id AND p.webNotification = u.webNotification ORDER BY p.id",
+                                           Object[].class)
+                              .setParameter("id", Long.parseLong(notificationId))
+                              .getResultList();
+  }
+
+  /** The rows of notifications, of users and of parameters */
+  private List<Long> rowCounts() {
+    return Stream.of("NotificationsWebNotifEntity", "NotificationsWebUsersEntity", "NotificationsWebParamsEntity")
+                 .map(entity -> EntityManagerHolder.get()
+                                                   .createQuery("SELECT COUNT(e) FROM " + entity + " e", Long.class)
+                                                   .getSingleResult())
+                 .toList();
   }
 
   /**
