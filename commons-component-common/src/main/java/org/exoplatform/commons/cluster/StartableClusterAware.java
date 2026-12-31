@@ -22,7 +22,8 @@ package org.exoplatform.commons.cluster;
  * A class implementing this interface is executed will be started (execution of the method start())
  * during the startup of the platform but on one node only if running in cluster.
  * If the node running the cluster aware service is stopped during the execution of the service,
- * it will be started again on another cluster node, unless the isDone() method returns true.
+ * or disappears, it will be started again on another cluster node, unless the isDone() method
+ * returns true.
  */
 public interface StartableClusterAware {
     /**
@@ -40,4 +41,14 @@ public interface StartableClusterAware {
      * Stop service by the current node
      */
     default void stop() {}
+
+    /**
+     * Whether all the work of the service has ended, once {@link #stop()} was
+     * called. Until it answers true, the node that runs the service keeps its
+     * place, so that no other node starts it. A service whose work can go on
+     * after stop() returns overrides this method.
+     */
+    default boolean isStopped() {
+        return true;
+    }
 }

@@ -21,6 +21,7 @@ package org.exoplatform.commons.upgrade;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 import jakarta.servlet.ServletContext;
 
@@ -58,6 +59,9 @@ public class UpgradeProductService implements StartableClusterAware {
   private static final String              PRODUCT_VERSION_ZERO          = "0";
 
   private ExecutorService executorService = Executors.newCachedThreadPool();
+
+  /** Set by {@link #stop()}: no upgrade is started after it */
+  private volatile boolean stopped;
 
   private PortalContainer portalContainer;
 
@@ -171,6 +175,9 @@ public class UpgradeProductService implements StartableClusterAware {
     // If the upgradePluginNames array contains less elements than
     // the upgradePlugins list, execute these remaining plugins.
     for (UpgradeProductPlugin upgradeProductPlugin : upgradePlugins) {
+      if (stopped) {
+        break;
+      }
       try {
         // Get stored version for this specific Upgrade Plugin from
         // SettingService
@@ -195,6 +202,10 @@ public class UpgradeProductService implements StartableClusterAware {
         if (upgradeProductPlugin.shouldProceedToUpgrade(currentVersion,
                                                         previousGroupVersion,
                                                         previousUpgradePluginExecutionContext)) {
+          // Nothing is recorded for an upgrade that isn't started
+          if (stopped) {
+            break;
+          }
           // Record the version the plugin upgrades from, for a plugin that has
           // no record yet. A successful upgrade replaces it with the running
           // version. When both are the same, nothing is recorded here: every
@@ -231,7 +242,8 @@ public class UpgradeProductService implements StartableClusterAware {
                 }
               });
             }
-          } else {
+          } else if (!stopped) {
+            // Tested again: the stop can come while the upgrade was prepared
             proceedToUpgrade(upgradeProductPlugin, currentVersion, previousVersion, previousUpgradePluginExecutionContext);
           }
         } else {
@@ -244,6 +256,16 @@ public class UpgradeProductService implements StartableClusterAware {
         logUpgradeFailure(upgradeProductPlugin, e);
       }
     }
+    if (stopped) {
+      if (productInformations.isFirstRun()) {
+        // The running version is stored already: a later start reads it as the former one
+        LOG.warn("The upgrade service is stopped on a first run: the upgrade plugins not reached may not be run later");
+      } else {
+        LOG.warn("The upgrade service is stopped: the upgrade plugins left are run at a next startup,"
+            + " and the product information isn't stored");
+      }
+      return;
+    }
     try {
       productInformations.initProductInformation(productInformations.getProductInformationProperties());
       productInformations.storeProductInformation(productInformations.getProductInformation());
@@ -254,10 +276,23 @@ public class UpgradeProductService implements StartableClusterAware {
 
   /**
    * {@inheritDoc}
+   * <p>
+   * No upgrade is started once it is called: those under way go to their end.
    */
   @Override
   public void stop() {
+    stopped = true;
     executorService.shutdown();
+  }
+
+  /**
+   * {@inheritDoc}
+   * <p>
+   * The asynchronous upgrades that were submitted go on after {@link #stop()}.
+   */
+  @Override
+  public boolean isStopped() {
+    return executorService.isTerminated();
   }
 
   @Override
@@ -363,22 +398,36 @@ public class UpgradeProductService implements StartableClusterAware {
                                      String previousVersion,
                                      String currentVersion,
                                      final UpgradePluginExecutionContext previousUpgradePluginExecutionContextFinal) {
-    executorService.execute(() -> {
-      ExoContainerContext.setCurrentContainer(portalContainer);
-      RequestLifeCycle.begin(portalContainer);
-      try {
-        proceedToUpgrade(upgradeProductPlugin,
-                         currentVersion,
-                         previousVersion,
-                         previousUpgradePluginExecutionContextFinal);
-      } catch (Exception | LinkageError e) {
-        // beforeUpgrade and afterUpgrade fail out of the upgrade's own catch,
-        // and nothing else would log it on this thread
-        logUpgradeFailure(upgradeProductPlugin, e);
-      } finally {
-        RequestLifeCycle.end();
-      }
-    });
+    if (stopped) {
+      logNotRun(upgradeProductPlugin);
+      return;
+    }
+    try {
+      executorService.execute(() -> {
+        ExoContainerContext.setCurrentContainer(portalContainer);
+        RequestLifeCycle.begin(portalContainer);
+        try {
+          proceedToUpgrade(upgradeProductPlugin,
+                           currentVersion,
+                           previousVersion,
+                           previousUpgradePluginExecutionContextFinal);
+        } catch (Exception | LinkageError e) {
+          // beforeUpgrade and afterUpgrade fail out of the upgrade's own catch,
+          // and nothing else would log it on this thread
+          logUpgradeFailure(upgradeProductPlugin, e);
+        } finally {
+          RequestLifeCycle.end();
+        }
+      });
+    } catch (RejectedExecutionException e) {
+      // Stopped after the test above: raised during the startup, it would end it
+      logNotRun(upgradeProductPlugin);
+    }
+  }
+
+  private void logNotRun(UpgradeProductPlugin upgradeProductPlugin) {
+    LOG.warn("The upgrade service is stopped: the upgrade plugin {} isn't run here, it is run at a next startup",
+             upgradeProductPlugin.getName());
   }
 
 }
