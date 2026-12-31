@@ -25,6 +25,11 @@ import org.hibernate.dialect.MySQLDialect;
 import org.hibernate.dialect.PostgreSQLDialect;
 import org.junit.jupiter.api.Test;
 
+/**
+ * The MySQL and PostgreSQL statements are compared as text here, and only the
+ * HSQLDB one is run by the tests: a change to them has to be run on those
+ * databases.
+ */
 public class WebParamsInsertSqlTest {
 
   @Test
