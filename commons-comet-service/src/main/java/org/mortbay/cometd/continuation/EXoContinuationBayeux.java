@@ -22,7 +22,10 @@ import java.util.*;
 import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 import jakarta.servlet.ServletConfig;
 
@@ -45,6 +48,8 @@ import org.exoplatform.services.organization.User;
 import org.exoplatform.services.organization.UserStatus;
 import org.exoplatform.services.security.ConversationRegistry;
 
+import org.mortbay.cometd.continuation.model.UserToken;
+
 public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposable {
 
   /**
@@ -59,9 +64,26 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
   static final String                     GENERATION_ATTRIBUTE = "exo.cometd.userGeneration";
 
   /**
+   * The session attribute that holds the id a client's session handshook with,
+   * a user of the store or not.
+   */
+  static final String                     HANDSHAKE_ATTRIBUTE  = "exo.cometd.handshakeId";
+
+  /**
+   * How long the token of an id the store does not hold is kept unused, once no
+   * session of the id is open.
+   */
+  private static final long               TOKEN_IDLE_MILLIS    = TimeUnit.HOURS.toMillis(24);
+
+  /**
+   * The shortest time between two looks for the tokens to release.
+   */
+  private static final long               RELEASE_GAP_MILLIS   = TimeUnit.MINUTES.toMillis(10);
+
+  /**
    * Map for userToken.
    */
-  private static Map<String, String>      userToken         = new ConcurrentHashMap<>();
+  private static Map<String, UserToken>   userToken         = new ConcurrentHashMap<>();
 
   /**
    * Stores the eXoID <=> clientID association
@@ -108,6 +130,16 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
    * longer holds was deleted, and is refused.
    */
   private final Set<String>               storeUserIds      = ConcurrentHashMap.newKeySet();
+
+  /**
+   * The time from which the tokens to release are looked for again.
+   */
+  private final AtomicLong                nextRelease       = new AtomicLong();
+
+  /**
+   * The current time, in milliseconds since the epoch.
+   */
+  private LongSupplier                    clock             = System::currentTimeMillis;
 
   /**
    * Logger.
@@ -166,6 +198,10 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
   }
 
   /**
+   * The token of an id, marked used, or a new one. The token of an id that is
+   * not a user of the store, such as a call guest's, is released once it has
+   * been unused for 24 hours and no session of the id is open.
+   *
    * @param eXoId the client id.
    * @return token for client
    */
@@ -174,12 +210,15 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
       // No handshake presents a null id: the token is never checked
       return newToken();
     }
-    String token = userToken.get(eXoId);
-    if (token != null) {
-      return token;
+    UserToken token = useToken(eXoId);
+    if (token == null) {
+      rememberStoreUser(eXoId);
+      if (!storeUserIds.contains(eXoId)) {
+        releaseIdleTokens();
+      }
+      token = userToken.computeIfAbsent(eXoId, id -> new UserToken(newToken(), clock.getAsLong()));
     }
-    rememberStoreUser(eXoId);
-    return userToken.computeIfAbsent(eXoId, id -> newToken());
+    return token.value();
   }
 
   /**
@@ -474,6 +513,74 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
     return Long.toString(this.getRandom(System.identityHashCode(this) ^ System.currentTimeMillis()), 36);
   }
 
+  /**
+   * Marks the token of an id used now, in the same step as it is read: a token
+   * read so is released only once it has been unused again.
+   *
+   * @param userId an id
+   * @return its token, or null when it holds none
+   */
+  private UserToken useToken(String userId) {
+    return userToken.computeIfPresent(userId, (id, token) -> token.usedAt(clock.getAsLong()));
+  }
+
+  /**
+   * The check of the token a handshake presents, which marks it used in the
+   * same step: a token found valid here is not released before its session is
+   * recorded.
+   *
+   * @param userId the id the handshake presents
+   * @param presented the token it presents
+   * @return whether it is the token of the id
+   */
+  private boolean acceptToken(String userId, String presented) {
+    if (userId == null) {
+      return false;
+    }
+    UserToken token = userToken.computeIfPresent(userId, (id, current) -> {
+      if (current.value().equals(presented)) {
+        return current.usedAt(clock.getAsLong());
+      }
+      return current;
+    });
+    return token != null && token.value().equals(presented);
+  }
+
+  /**
+   * Releases the tokens left unused by the ids that are not users of the store
+   * and hold no session: at most once every 10 minutes, by the one caller that
+   * takes the turn, with no lock held against the others.
+   */
+  private void releaseIdleTokens() {
+    long now = clock.getAsLong();
+    long due = nextRelease.get();
+    if (now >= due && nextRelease.compareAndSet(due, now + RELEASE_GAP_MILLIS)) {
+      userToken.forEach((userId, token) -> releaseIfIdle(userId, token, now));
+    }
+  }
+
+  /**
+   * Releases the token of an id when it has been unused for 24 hours, its id is
+   * not a user of the store and holds no session, and it is still the one read:
+   * a use since it was read keeps it.
+   *
+   * @param userId an id
+   * @param token its token, as read
+   * @param now the current time, in milliseconds since the epoch
+   */
+  void releaseIfIdle(String userId, UserToken token, long now) {
+    if (now - token.lastUsed() > TOKEN_IDLE_MILLIS && !storeUserIds.contains(userId) && !clientIDs.containsKey(userId)) {
+      userToken.remove(userId, token);
+    }
+  }
+
+  /**
+   * @param clock gives the current time, in milliseconds since the epoch
+   */
+  void setClock(LongSupplier clock) {
+    this.clock = clock;
+  }
+
   private <T> T service(Class<T> type) {
     return container == null ? null : container.getComponentInstanceOfType(type);
   }
@@ -525,8 +632,8 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
     private boolean checkUser(ServerMessage message) {
       String userId = (String) message.get("exoId");
       String eXoToken = (String) message.get("exoToken");
-      String token = userId == null ? null : userToken.get(userId);
-      return token != null && token.equals(eXoToken);
+      UserToken token = userId == null ? null : userToken.get(userId);
+      return token != null && token.value().equals(eXoToken);
     }
 
     /**
@@ -550,10 +657,13 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
         // Another node of the cluster proves itself with the cluster secret,
         // never with a user's token
         return isTrustedOortHandshake(message);
-      } else if (checkUser(message) && bayeux.admitUser(client, (String) message.get("exoId"))) {
+      } else if (bayeux.acceptToken((String) message.get("exoId"), (String) message.get("exoToken"))
+          && bayeux.admitUser(client, (String) message.get("exoId"))) {
         client.addListener(this);
 
         String eXoID = (String) message.get("exoId");
+        // Read when the session ends, to mark the token of the id used then
+        client.setAttribute(HANDSHAKE_ATTRIBUTE, eXoID);
         bayeux.seti.associate(eXoID, client);
         // Under the lock of the map, so that a session removed at the same time never drops this one
         clientIDs.compute(eXoID, (userId, ids) -> {
@@ -608,6 +718,11 @@ public class EXoContinuationBayeux extends BayeuxServerImpl implements Disposabl
 
     @Override
     public void removed(ServerSession session, ServerMessage message, boolean timeout) {
+      // Marked used before the session leaves the map: the token is never seen with neither a session nor a recent use
+      String userId = (String) session.getAttribute(HANDSHAKE_ATTRIBUTE);
+      if (userId != null) {
+        bayeux.useToken(userId);
+      }
       // The map is iterated under its lock: sessions are added and removed by several threads
       synchronized (clientIDs) {
         Iterator<Entry<String, Set<String>>> iter = clientIDs.entrySet().iterator();
